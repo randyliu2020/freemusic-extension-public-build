@@ -1300,7 +1300,7 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
         [self test:@"short_outer_timeout_keeps_responsive_runtime_and_recovers" body:^NSDictionary *{return [self pendingParseCancelled:NO];}];
         [self test:@"manager_rejects_sources_without_a_routable_quality_intersection" body:^NSDictionary *{
             __block FMXManager *manager;__block NSURL *directory;Main(^{manager=[(id)NSClassFromString(@"FMXManager") shared];directory=[manager directory];});
-            NSArray *manifests=@[@{@"kw":@{@"type":@"music",@"actions":@[@"musicUrl"],@"qualitys":@[@"128k"]}},@{@"wy":@{@"type":@"music",@"actions":@[@"musicUrl"],@"qualitys":@[]}},@{@"kg":@{@"type":@"music",@"actions":@[@"musicUrl"],@"qualitys":@[@"flac"]}}];
+            NSArray *manifests=@[@{@"kw":@{@"type":@"music",@"actions":@[@"musicUrl"],@"qualitys":@[@"128k"]}},@{@"wy":@{@"type":@"music",@"actions":@[@"musicUrl"],@"qualitys":@[]}},@{@"kg":@{@"type":@"music",@"actions":@[@"musicUrl"],@"qualitys":@[@"unknown-format"]}}];
             for(NSUInteger i=0;i<manifests.count;i++) {
                 NSString *json=[[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:manifests[i] options:0 error:nil] encoding:NSUTF8StringEncoding];
                 NSString *script=[NSString stringWithFormat:@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/unused'));lx.send('inited',{sources:%@});",json];
@@ -1310,17 +1310,17 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
                 Check(Until(^BOOL{return manager.runtime==nil && [manager.status containsString:@"没有本版可用平台"];},5),@"Valid LX manifest without a usable native route must be rejected");
                 __block BOOL clear=NO;Main(^{clear=manager.selectedFile==nil && [[NSUserDefaults.standardUserDefaults objectForKey:@"FMX.selectedSource"] isEqual:@"SmokeFixture.js"] && [NSUserDefaults.standardUserDefaults boolForKey:@"FMX.sourceActivationPending"];});Check(clear,@"Rejected source is not active; last working selection survives with automatic retry paused");
             }
-            return @{@"rejected_fixtures":@[@"kw-only",@"wy-empty-quality",@"kg-flac-only"]};
+            return @{@"rejected_fixtures":@[@"kw-only",@"wy-empty-quality",@"kg-unknown-quality"]};
         }];
         [self test:@"manager_displays_only_the_routable_manifest_intersection" body:^NSDictionary *{
             __block FMXManager *manager;__block NSURL *directory;Main(^{manager=[(id)NSClassFromString(@"FMXManager") shared];directory=[manager directory];});
-            NSString *script=@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/unused'));lx.send('inited',{sources:{kw:{type:'music',actions:['musicUrl'],qualitys:['128k']},tx:{type:'music',actions:['musicUrl'],qualitys:['320k']},kg:{type:'music',actions:['musicUrl'],qualitys:['flac']}}});";
+            NSString *script=@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/unused'));lx.send('inited',{sources:{kw:{type:'music',actions:['musicUrl'],qualitys:['128k']},tx:{type:'music',actions:['musicUrl'],qualitys:['320k']},kg:{type:'music',actions:['musicUrl'],qualitys:['flac']},qs:{type:'music',actions:['musicUrl'],qualitys:['128k']}}});";
             NSError *error=nil;Check([script writeToURL:[directory URLByAppendingPathComponent:@"MixedFixture.js"] atomically:YES encoding:NSUTF8StringEncoding error:&error],error.localizedDescription);
             Main(^{[manager activate:@{@"file":@"MixedFixture.js",@"name":@"Mixed fixture"}];});
-            Check(Until(^BOOL{return manager.runtime.manifest!=nil && [manager.status containsString:@"已启用"];},5),@"Mixed source initializes with its usable QQ intersection");
+            Check(Until(^BOOL{return manager.runtime.manifest!=nil && [manager.status containsString:@"已启用"];},5),@"Mixed source initializes with its supported platform and quality intersection");
             __block NSString *status;Main(^{status=manager.status;});
-            Check([status hasSuffix:@"· QQ"] && ![status containsString:@"酷狗"] && ![status containsString:@"酷我"],@"Status must list only QQ, not unsupported manifest platforms/qualities");
-            return @{@"displayed_route":@"QQ",@"status":status};
+            Check([status hasSuffix:@"· QQ / 酷狗 / 汽水"] && ![status containsString:@"酷我"],@"Status lists QQ, eligible Kugou and Qishui and excludes the unavailable platform");
+            return @{@"displayed_routes":@[@"QQ",@"酷狗",@"汽水"],@"status":status};
         }];
         [self test:@"disable_clears_runtime_and_saved_selection" body:^NSDictionary *{
             __block BOOL clean=NO;Main(^{FMXManager *manager=[(id)NSClassFromString(@"FMXManager") shared];[manager disable];clean=manager.runtime==nil && manager.playbackStatus==nil && manager.playbackRequest==nil && [NSUserDefaults.standardUserDefaults objectForKey:@"FMX.selectedSource"]==nil;});

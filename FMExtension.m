@@ -235,8 +235,8 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 3 : section == 1 ? [FMXManager shared].files.count + 1 : (section == 2 || section == 3) ? 2 : 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return @[@"搜索", @"JS 音源", @"锁屏", @"音源状态", @"听歌记录"][section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"开启后，首页搜索汇总网易云、QQ、酷狗和汽水。单独搜索某个平台时，请关闭聚合搜索。汽水歌曲可使用支持汽水的插件。";
-    if (section == 1) return @"支持洛雪格式，以及为汽水提供播放地址的 MusicFree 插件。酷狗根据歌曲已知的音质信息选档。仅启用你信任的脚本。";
+    if (section == 0) return @"开启后，首页搜索汇总网易云、QQ、酷狗和汽水。单独搜索某个平台时，请关闭聚合搜索。汽水搜索结果使用原版详情页。";
+    if (section == 1) return @"通用解析入口可运行洛雪音源和汽水 MusicFree 插件。汽水原版直连入口仍由 App 处理。酷狗根据歌曲已知的音质信息选档。仅启用你信任的脚本。";
     if (section == 2) return @"用当前封面在手机上生成轻微缩放的循环动画。系统需要时才生成；低电量或减少动态效果开启时显示静态封面。需要 iOS 26 或更高版本。";
     if (section == 4) return @"按实际听歌记录查看月度、年度偏好，只保存在本机。";
     return @"扩展 v13。播放时优先读取这首歌的本地下载，其次使用当前音源下已缓存的完整音频。仅有播放地址时仍需联网。";
