@@ -50,7 +50,7 @@ static NSSet<NSString *> *FMCacheSanitizeServers(id value) {
     if (![value isKindOfClass:NSArray.class] && ![value isKindOfClass:NSSet.class]) return result;
     for (id item in value) {
         if ([item isKindOfClass:NSString.class] &&
-            ([@"wy" isEqual:item] || [@"qq" isEqual:item] || [@"kg" isEqual:item])) [result addObject:item];
+            ([@"wy" isEqual:item] || [@"qq" isEqual:item] || [@"kg" isEqual:item] || [@"qs" isEqual:item])) [result addObject:item];
     }
     return [result copy];
 }

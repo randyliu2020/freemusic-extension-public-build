@@ -24,11 +24,19 @@ int main(int argc,const char *argv[]){@autoreleasepool{
     Check(lists.count==3&&[lists[2][@"title"] isEqual:@"Imported"],@"existing 4.2.9 imports and cloud lists available");
     NSString *cloudKey=lists[0][@"key"],*other=lists[1][@"key"],*local=lists[2][@"key"];
     NSError *err=nil;
-    Check([store saveEditorListOrder:@[local,other,cloudKey] error:&err],@"cross-cloud/local playlist reorder");
+    NSArray *oldOrder=[lists valueForKey:@"key"], *manualOrder=@[local,other,cloudKey];
+    Check([store saveEditorListOrder:manualOrder replacing:oldOrder error:&err],@"cross-cloud/local playlist reorder");
     NSDictionary *arranged=[store mergePlaylistList:response];
     Check([arranged[@"data"][0][@"id"] isEqual:@(-1000000)]&&[arranged[@"data"][2][@"id"] isEqual:@17]&&
         [arranged[@"original"] isEqual:@7]&&[arranged[@"data"][2][@"native_unknown_field"] isEqual:@"preserve"],@"original native list response projects order and preserves extras");
-    Check(![store saveEditorListOrder:@[cloudKey,local] error:&err],@"stale list inventory does not overwrite");
+    Check(![store saveEditorListOrder:@[cloudKey,local] replacing:manualOrder error:&err],@"stale list inventory does not overwrite");
+    Check(![store saveEditorListOrder:oldOrder replacing:oldOrder error:&err] &&
+          [[store.editorPlaylists valueForKey:@"key"] isEqual:manualOrder],@"stale drag with unchanged membership preserves the newer order");
+    [store mergePlaylistList:Reply(@[Cloud(@19,@7,@"Cloud One"),cloud[1],cloud[0]])];
+    NSArray *withArrival=store.editorPlaylists;
+    Check(withArrival.count==4 && [[withArrival valueForKey:@"id"] isEqual:@[@(-1000000),@18,@17,@19]] &&
+          ![withArrival[2][@"key"] isEqual:withArrival[3][@"key"]],@"new and same-name playlists append with independent identities");
+    [store mergePlaylistList:response];
     Check([store renameEditorPlaylist:cloudKey title:@"Cloud local alias" error:&err]&&[store renameEditorPlaylist:local title:@"New import name" error:&err],@"cloud local alias and local playlist rename");
     Check(![store renameEditorPlaylist:local title:@"  " error:&err],@"blank rename rejected");
     Check([store.nativePlaylists.firstObject[@"title"] isEqual:@"New import name"]&&[[[store mergePlaylistList:response][@"data"] lastObject][@"title"] isEqual:@"Cloud local alias"],@"both original and import entry names reflect changes");
@@ -53,7 +61,7 @@ int main(int argc,const char *argv[]){@autoreleasepool{
     Check([reload.editorPlaylists.firstObject[@"key"] isEqual:local]&&[reload.editorPlaylists.lastObject[@"title"] isEqual:@"Cloud local alias"]&&
         [[reload editorTracks:cloudKey] count]==2&&[[reload editorTracks:local] count]==1,@"all four edit types survive restart");
     [reload mergePlaylistList:nil];
-    Check([reload saveEditorListOrder:@[local] error:&err],@"offline library still editable");
+    Check([reload saveEditorListOrder:@[local] replacing:@[local] error:&err],@"offline library still editable");
     [reload mergePlaylistList:response];
     Check([[reload.editorPlaylists valueForKey:@"key"] isEqual:@[local,other,cloudKey]],@"temporarily absent cloud lists retain their order");
     NSDictionary *foreign=[reload mergePlaylistList:Reply(@[Cloud(@17,@8,@"Second account")])];
@@ -63,6 +71,14 @@ int main(int argc,const char *argv[]){@autoreleasepool{
     [reload mergePlaylistList:response];
     NSDictionary *ambiguous=Reply(@[songs[0],songs[0]]);
     Check([[reload mergeTracks:ambiguous playlistID:@"17"] isEqual:ambiguous]&&![reload editorTracks:cloudKey],@"ambiguous records rendered without destructive editing");
+    NSArray *nativeIDs=@[@"18",@"-1000000",@"17"];
+    Check(![reload responseForAction:@"playlist_reorder" parameters:@{@"ids":[nativeIDs componentsJoinedByString:@","]} importRequest:nil] &&
+          [[reload.editorPlaylists valueForKey:@"key"] isEqual:manualOrder],@"mixed native reorder waits for cloud success before modifying local state");
+    Check([reload saveNativeListOrder:nativeIDs replacing:manualOrder error:&err] &&
+          [[[reload mergePlaylistList:response][@"data"] valueForKey:@"id"] isEqual:@[@18,@(-1000000),@17]],@"native and editor reorder share one interleaved library order");
+    Check(![reload saveNativeListOrder:nativeIDs replacing:manualOrder error:&err],@"late cloud reorder completion cannot overwrite a newer order");
+    FMLXMCLocalStore *final=[[FMLXMCLocalStore alloc] initWithDirectory:root];
+    Check([[[final mergePlaylistList:response][@"data"] valueForKey:@"id"] isEqual:@[@18,@(-1000000),@17]],@"native interleaved ordering survives relaunch");
     [NSFileManager.defaultManager removeItemAtURL:root error:nil];
     if(argc>1){NSData *report=[NSJSONSerialization dataWithJSONObject:@{@"passed":@YES,@"assertion_count":@(checks),@"original_app_used":@NO} options:0 error:nil];Check([report writeToFile:@(argv[1]) atomically:YES],@"write results");}
     printf("PASS playlist editor (%u checks)\n",checks);

@@ -28,7 +28,7 @@ typedef void (^FMQualityResolutionCompletion)(NSURL * _Nullable URL,
     NSString * _Nullable requestedQuality, NSError * _Nullable error);
 
 /// One song/source-generation session. All mutable state and callbacks are main-queue confined.
-/// Common qualities are tried highest first; kg is restricted to 128k. Replay-enabled
+/// The caller supplies track-eligible qualities, tried highest first. Replay-enabled
 /// sessions can refresh a remotely delivered candidate once after a media failure.
 /// A successful URL is an unverified candidate, not proof of its actual encoded quality.
 @interface FMQualityResolver : NSObject

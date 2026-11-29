@@ -2,11 +2,16 @@
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <Security/Security.h>
+#import <objc/runtime.h>
 #import <math.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
 
 NSString * const LXSourceRuntimeErrorDomain = @"FreeMusic.LXSourceRuntime";
+static char LXSystemMediaHeadersKey;
+BOOL LXMusicFreeUsesSystemMediaHeaders(NSURL *URL) {
+    return [objc_getAssociatedObject(URL, &LXSystemMediaHeadersKey) boolValue];
+}
 static const NSUInteger LXMaxResponseBytes = 4 * 1024 * 1024;
 static const NSUInteger LXMaxRequestBytes = 1024 * 1024;
 static NSError *LXError(NSInteger code, NSString *message) {
@@ -350,7 +355,15 @@ static NSDictionary *LXCrypto(NSString *operation, NSDictionary *args) {
             }
             self->_context[@"__LXScriptInfo"] = info;
             [self->_context evaluateScript:self->_bootstrap withSourceURL:[NSURL URLWithString:@"lx-runtime://bootstrap.js"]];
-            if (!self->_context.exception) [self->_context evaluateScript:script withSourceURL:[NSURL URLWithString:@"lx-runtime://imported-source.js"]];
+            if (!self->_context.exception) {
+                NSString *program = script;
+                if ([script containsString:@"getMediaSource"] &&
+                    [script rangeOfString:@"(?m)(?:^|[;}])\\s*(?:module\\s*\\.\\s*exports\\s*=|(?:module\\s*\\.\\s*)?exports\\s*\\.\\s*getMediaSource\\s*=)"
+                                  options:NSRegularExpressionSearch].location != NSNotFound) {
+                    program = [NSString stringWithFormat:@"__FMInstallMusicFree(function(module,exports,require,__musicfree_require,fetch,AbortController){\n%@\n});", script];
+                }
+                [self->_context evaluateScript:program withSourceURL:[NSURL URLWithString:@"lx-runtime://imported-source.js"]];
+            }
             self->_evaluated = YES;
             if ([self isInvalidated]) return;
             if (self->_context.exception) {
@@ -371,9 +384,10 @@ static NSDictionary *LXCrypto(NSString *operation, NSDictionary *args) {
     bridge[@"cancelHTTP"] = ^(NSString *identifier) { [weakSelf cancelHTTP:identifier]; };
     bridge[@"timer"] = ^(NSString *identifier, double milliseconds, BOOL repeat) { [weakSelf startTimer:identifier milliseconds:milliseconds repeat:repeat]; };
     bridge[@"cancelTimer"] = ^(NSString *identifier) { [weakSelf cancelTimer:identifier]; };
-    bridge[@"resolve"] = ^(NSString *identifier, NSString *URL, NSString *error) {
+    bridge[@"resolve"] = ^(NSString *identifier, NSString *URL, NSString *error, BOOL systemHeaders) {
         NSURL *parsed = URL.length ? [NSURL URLWithString:URL] : nil;
         NSError *failure = error.length ? LXError(5,error) : (LXIsHTTPURL(parsed) ? nil : LXError(5,@"Invalid music URL"));
+        if (!failure && systemHeaders) objc_setAssociatedObject(parsed, &LXSystemMediaHeadersKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [weakSelf finishResolve:identifier URL:failure ? nil : parsed error:failure];
     };
     bridge[@"codec"] = ^NSDictionary *(NSString *operation, JSValue *value, NSString *encoding) { return LXCodec(operation,[value toObject],encoding); };

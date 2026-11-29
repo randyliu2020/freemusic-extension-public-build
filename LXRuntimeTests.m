@@ -6,6 +6,7 @@
 #import <unistd.h>
 #import <stdatomic.h>
 #import <errno.h>
+#import <string.h>
 
 static void Require(BOOL value, NSString *message) {
     if (!value) { fprintf(stderr,"FAIL: %s\n",message.UTF8String); exit(1); }
@@ -60,10 +61,18 @@ static int StartFixtureServer(uint16_t *port) {
                 NSData *json=[NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
                 BOOL binary=[requestText hasPrefix:@"GET /binary "];
                 if(binary){const unsigned char bytes[]={0,255,128,65,0};json=[NSData dataWithBytes:bytes length:sizeof(bytes)];}
+                BOOL wave=[requestText hasPrefix:@"GET /tone.wav "];
+                if (wave) {
+                    // Self-authored PCM waveform. One mono channel, 8 kHz, two samples.
+                    const unsigned char bytes[]={'R','I','F','F',40,0,0,0,'W','A','V','E',
+                        'f','m','t',' ',16,0,0,0,1,0,1,0,0x40,0x1f,0,0,0x80,0x3e,0,0,
+                        2,0,16,0,'d','a','t','a',4,0,0,0,0x00,0x10,0x00,0xf0};
+                    json=[NSData dataWithBytes:bytes length:sizeof(bytes)];
+                }
                 if([requestText hasPrefix:@"GET /slow "])usleep(200000);
                 BOOL oversized=[requestText hasPrefix:@"GET /oversized "];
                 BOOL head = [requestText hasPrefix:@"HEAD "];
-                NSString *header=[NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: %@\r\nSet-Cookie: fixture=must-not-persist\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",head ? @"audio/mpeg" : binary ? @"application/octet-stream" : @"application/json",(unsigned long)(head ? 10*1024*1024 : oversized ? 4*1024*1024+1 : json.length)];
+                NSString *header=[NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: %@\r\nSet-Cookie: fixture=must-not-persist\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",head ? @"audio/mpeg" : wave ? @"audio/wav" : binary ? @"application/octet-stream" : @"application/json",(unsigned long)(head ? 10*1024*1024 : oversized ? 4*1024*1024+1 : json.length)];
                 NSMutableData *reply=[[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy]; if (!head) [reply appendData:json];
                 NSUInteger sent=0; while (sent<reply.length) { ssize_t n=send(client,(const char *)reply.bytes+sent,reply.length-sent,0); if(n<=0) break; sent+=(NSUInteger)n; }
                 close(client);
@@ -90,6 +99,28 @@ static void Resolve(LXSourceRuntime *runtime, NSString *song, BOOL success, NSSt
         complete=YES;
     }];
     Wait(^BOOL{return complete;},4);
+}
+static void MusicFreePlugin(NSString *bootstrap, uint16_t port) {
+    LXSourceRuntime *runtime=[[LXSourceRuntime alloc] initWithBootstrapScript:bootstrap];
+    NSString *script=[NSString stringWithFormat:
+        @"const origin='http://127.0.0.1:%hu';\n"
+        "module.exports={platform:'示例音乐-汽水',async getMediaSource(item,quality){"
+        "if(item.id!=='9007199254740993123'||item.title!=='Test Tone'||quality!=='high') throw Error('metadata/quality mismatch');"
+        "const r=await require('axios').get(origin+'/fixture',{timeout:500,validateStatus:s=>s===200});"
+        "if(r.data.cookie)throw Error('unexpected cookie');"
+        "return {url:origin+'/tone.wav',headers:{'User-Agent':'fixture-only'}};}};",port];
+    Load(runtime,script,YES);
+    Require([runtime.manifest[@"protocol"] isEqual:@"musicfree"] && runtime.manifest[@"sources"][@"qs"],@"MusicFree platform manifest");
+    __block BOOL complete=NO;
+    [runtime resolveIsolatedMusicURLForSource:@"qs" musicInfo:@{@"songmid":@"9007199254740993123",@"name":@"Test Tone"}
+                                     quality:@"flac" timeout:3 completion:^(NSURL *URL,NSError *error) {
+        Require(!error && LXMusicFreeUsesSystemMediaHeaders(URL),@"Isolated MusicFree result with system default headers");
+        NSData *media=[NSData dataWithContentsOfURL:URL];
+        Require(media.length==48 && !memcmp(media.bytes,"RIFF",4),@"Resolved WAV can be downloaded and read");
+        complete=YES;
+    }];
+    Wait(^BOOL{return complete;},5);
+    [runtime invalidate];
 }
 static void AuthenticatedQQ(LXSourceRuntime *runtime, uint16_t port) {
     // Self-authored flow on loopback: pending initialization request, callback
@@ -298,7 +329,7 @@ int main(int argc,const char *argv[]) {
         "check(typeof lx.send('inited',{sources:{wy:{type:'music',actions:['musicUrl'],qualitys:['128k']},qs:{type:'music',actions:['musicUrl'],qualitys:['128k']}}}).then==='function','send Promise');",port];
         LXSourceRuntime *runtime=[[LXSourceRuntime alloc] initWithBootstrapScript:bootstrap];
         Load(runtime,script,YES);
-        Require(runtime.manifest[@"sources"][@"qs"]==nil && runtime.manifest[@"sources"][@"wy"]!=nil,@"Unknown platform filtering");
+        Require(runtime.manifest[@"sources"][@"qs"]!=nil && runtime.manifest[@"sources"][@"wy"]!=nil,@"Both supported platforms survive manifest filtering");
         for(NSString *song in @[@"normal",@"text-body",@"json-body",@"cookies",@"head",@"timer",@"binary-response",@"binary-body",@"multipart",@"form",@"network-cancel"]) Resolve(runtime,song,YES,nil);
         Resolve(runtime,@"nonbinary-reject",NO,@"binary:true");
         Resolve(runtime,@"oversized-response",NO,@"4 MiB");
@@ -315,6 +346,7 @@ int main(int argc,const char *argv[]) {
         [delayed invalidate];
         LXSourceRuntime *missing=[[LXSourceRuntime alloc] initWithBootstrapScript:bootstrap]; Load(missing,@"const fixture=1;",NO);
         AuthenticatedQQ([[LXSourceRuntime alloc] initWithBootstrapScript:bootstrap],port);
+        MusicFreePlugin(bootstrap,port);
         CompatibilityCrypto(bootstrap);
         IsolatedResolutions(bootstrap);
         shutdown(server,SHUT_RDWR); close(server);

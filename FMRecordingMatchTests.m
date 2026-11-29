@@ -153,6 +153,67 @@ int main(int argc, const char **argv) {
         Check(![store lookupServer:@"qq" trackID:@"download-MID"], @"ambiguous alternate song_id is skipped");
         Registry(index,@[With(alias,@{@"platform":@0})]);
         Check(![store lookupServer:@"qq" trackID:@"download-MID"], @"contradictory platform never supplies a song_id alias");
+        NSDictionary *opaqueRow = @{@"server":@"qq", @"id":@"OldMedia", @"duration":@3};
+        NSURL *opaque = [music URLByAppendingPathComponent:@"qq_OldMedia.media"];
+        Sound(opaque,3); Registry(index,@[opaqueRow]);
+        NSURL *hint = [store lookupTrack:opaqueRow];
+        NSData *original = [NSData dataWithContentsOfURL:opaque], *registryBefore = [NSData dataWithContentsOfURL:index];
+        Check([hint.pathExtension isEqual:@"wav"] && [original isEqual:[NSData dataWithContentsOfURL:hint]] &&
+              [[store registeredTrackForNativeFile:opaque] isEqual:opaqueRow],
+              @"registered opaque WAV resolves to the same bytes with its playable suffix");
+        Check([[store lookupTrack:opaqueRow] isEqual:hint] && [[NSData dataWithContentsOfURL:index] isEqual:registryBefore],
+              @"repeat resolution preserves the manual media, identity and registry");
+        NSUInteger epoch = [store beginPlaybackSelection];
+        [store rejectURL:hint forSelection:epoch];
+        Check(![store lookupTrack:opaqueRow] && [[NSData dataWithContentsOfURL:opaque] isEqual:original],
+              @"rejected format hint cannot loop or delete its manual download");
+        [store beginPlaybackSelection];
+        Check([[store lookupTrack:opaqueRow] isEqual:hint], @"next selection retries its registered format hint");
+        [NSFileManager.defaultManager removeItemAtURL:opaque error:nil];
+        Check(![store lookupTrack:opaqueRow] && ![NSData dataWithContentsOfURL:hint],
+              @"deleting the manual download makes its format alias unreadable too");
+        NSURL *wrong = [music URLByAppendingPathComponent:@"qq_OldMedia.MP3"];
+        Sound(wrong,3);
+        NSURL *fromWrong = [store lookupTrack:opaqueRow];
+        Check([fromWrong.pathExtension isEqual:@"wav"] && [[NSData dataWithContentsOfURL:fromWrong] isEqual:original] &&
+              ![store lookupServer:@"qq" trackID:@"oldmedia"],
+              @"actual container repairs a mislabeled uppercase suffix, keeping MID case exact");
+        NSURL *m4aSource = [music URLByAppendingPathComponent:@"authored-encoder-output.m4a"];
+        EncodedSound(m4aSource,NO);
+        NSData *aac = [NSData dataWithContentsOfURL:m4aSource];
+        [aac writeToURL:wrong atomically:YES];
+        NSURL *newHint = [store lookupTrack:opaqueRow];
+        Check([newHint.pathExtension isEqual:@"m4a"] && [[NSData dataWithContentsOfURL:newHint] isEqual:aac],
+              @"replacement audio container invalidates the old hint");
+        NSURL *containerParent = [root URLByAppendingPathComponent:@"Containers/Data/Application" isDirectory:YES];
+        NSURL *currentContainer = [containerParent URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+        NSURL *formerContainer = [containerParent URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+        NSURL *newSupport = [currentContainer URLByAppendingPathComponent:@"Library/Application Support" isDirectory:YES];
+        NSURL *newDocs = [currentContainer URLByAppendingPathComponent:@"Documents" isDirectory:YES];
+        NSURL *newMusic = [newDocs URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
+        NSURL *newCaches = [currentContainer URLByAppendingPathComponent:@"Library/Caches" isDirectory:YES];
+        for (NSURL *dir in @[newSupport,newMusic,newCaches])
+            if (![NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) abort();
+        Registry([newSupport URLByAppendingPathComponent:@"downloaded_tracks.json"],@[opaqueRow]);
+        NSURL *currentFile = [newMusic URLByAppendingPathComponent:@"qq_OldMedia.wav"]; Sound(currentFile,3);
+        NSURL *formerFile = [formerContainer URLByAppendingPathComponent:@"Documents/Downloads/qq_OldMedia.mp3"];
+        FMPreferredDownloadStore *migrated = [[FMPreferredDownloadStore alloc] initWithApplicationSupport:newSupport documents:newDocs caches:newCaches];
+        NSDictionary *migratedTrack = [migrated registeredTrackForNativeFile:formerFile];
+        Check([migratedTrack isEqual:opaqueRow] && [[migrated lookupTrack:migratedTrack] isEqual:currentFile] &&
+              ![migrated registeredTrackForNativeFile:[formerContainer URLByAppendingPathComponent:@"Documents/Other/qq_OldMedia.mp3"]],
+              @"superseded container URL recovers only its exact registered identity under the current download root");
+        NSURL *oldSuffix = [newMusic URLByAppendingPathComponent:@"qq_OldMedia.mp3"];
+        NSDictionary *renamedTrack = [migrated registeredTrackForNativeFile:oldSuffix];
+        Check([renamedTrack isEqual:opaqueRow] && [[migrated lookupTrack:renamedTrack] isEqual:currentFile],
+              @"obsolete filename in the same container recovers the registered playable replacement");
+        NSURL *unrelated = [root URLByAppendingPathComponent:@"qq_OldMedia.MP3"];
+        Sound(unrelated,3);
+        Check(![store registeredTrackForNativeFile:unrelated] && ![store registeredTrackForNativeFile:unregistered],
+              @"only files in manual directories with a unique registration receive native recovery");
+        NSData *junk = [@"not audio" dataUsingEncoding:NSUTF8StringEncoding];
+        [junk writeToURL:wrong atomically:YES];
+        Check(![store lookupTrack:opaqueRow] && [[NSData dataWithContentsOfURL:wrong] isEqual:junk],
+              @"unreadable registered data is preserved and cannot use an old decoder result");
         NSString *hash = @"1234567890ABCDEF1234567890ABCDEF";
         NSDictionary *kg = @{@"server":@"kg", @"id":hash, @"duration":@3};
         NSURL *kgFile = [music URLByAppendingPathComponent:[NSString stringWithFormat:@"kg_%@.wav",hash.lowercaseString]]; Sound(kgFile,3);

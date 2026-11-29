@@ -20,6 +20,8 @@ static NSDictionary *FMParameters(NSString *string){
 @property(nonatomic,copy) NSString *action;
 @property(nonatomic,copy) NSString *playlistID;
 @property(nonatomic,copy) NSString *editorPlaylistKey;
+@property(nonatomic,copy) NSArray<NSString *> *reorderIDs;
+@property(nonatomic,copy) NSArray<NSString *> *observedListKeys;
 @property(nonatomic) BOOL directStream;
 @property(nonatomic,strong) dispatch_queue_t queue;
 @property(atomic) BOOL stopped;
@@ -104,18 +106,24 @@ static NSDictionary *FMParameters(NSString *string){
             }
         }
         if(self.stopped)return;
+        if ([self.action isEqual:@"playlist_reorder"]) {
+            self.reorderIDs=[parameters[@"ids"] componentsSeparatedByString:@","];
+            self.observedListKeys=[FMLXMCLocalStore.sharedStore.editorPlaylists valueForKey:@"key"];
+        }
         NSDictionary *result=[FMLXMCLocalStore.sharedStore responseForAction:self.action parameters:parameters importRequest:request];
         if(result){
             if([result[@"code"] integerValue]==200&&[@[@"playlist_get_tracks",@"import_playlist"] containsObject:self.action])FMTrackMetadataObserveResponse(result);
             [self deliver:result];return;
         }
         // Local IDs never go to the remote account, including mixed reorder IDs.
-        // The order of local entries is managed by the original library display;
-        // cloud order is sent with only its original, positive identities.
-        if([self.action isEqual:@"playlist_reorder"]){NSArray *ids=[parameters[@"ids"] componentsSeparatedByString:@","];NSMutableArray *cloud=[NSMutableArray array];BOOL local=NO;
-            for(NSString *identifier in ids){if([FMLXMCLocalStore.sharedStore ownsPlaylistID:identifier])local=YES;else[cloud addObject:identifier];}
+        if(self.reorderIDs){NSMutableArray *cloud=[NSMutableArray array];BOOL local=NO;
+            for(NSString *identifier in self.reorderIDs){if([FMLXMCLocalStore.sharedStore ownsPlaylistID:identifier])local=YES;else[cloud addObject:identifier];}
             if(local){if(!cloud.count){[self deliver:@{@"code":@200,@"data":@YES}];return;}parameters[@"ids"]=[cloud componentsJoinedByString:@","];[parameters removeObjectForKey:@"action"];NSMutableArray *parts=[NSMutableArray array];NSCharacterSet *allowed=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"];
-                for(NSString *key in parameters)[parts addObject:[NSString stringWithFormat:@"%@=%@",[key stringByAddingPercentEncodingWithAllowedCharacters:allowed],[parameters[key] stringByAddingPercentEncodingWithAllowedCharacters:allowed]]];request.HTTPBody=[[parts componentsJoinedByString:@"&"]dataUsingEncoding:NSUTF8StringEncoding];[request setValue:nil forHTTPHeaderField:@"Content-Length"];
+                  for(NSString *key in parameters)[parts addObject:[NSString stringWithFormat:@"%@=%@",[key stringByAddingPercentEncodingWithAllowedCharacters:allowed],[parameters[key] stringByAddingPercentEncodingWithAllowedCharacters:allowed]]];request.HTTPBody=[[parts componentsJoinedByString:@"&"]dataUsingEncoding:NSUTF8StringEncoding];[request setValue:nil forHTTPHeaderField:@"Content-Length"];
+                  NSURLComponents *url=[NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:NO];
+                  NSMutableArray *query=[NSMutableArray array];
+                  for (NSURLQueryItem *item in url.queryItems) if (![item.name isEqual:@"ids"]) [query addObject:item];
+                  if (query.count!=url.queryItems.count) { url.queryItems=query; request.URL=url.URL; }
             }
         }
         [NSURLProtocol setProperty:@YES forKey:FMLocalHandled inRequest:request];
@@ -139,7 +147,7 @@ static NSDictionary *FMParameters(NSString *string){
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler{
     if(self.stopped||self.finished){completionHandler(NSURLSessionResponseCancel);return;}
     self.response=response;
-    if(![self.action isEqual:@"playlist_list"]&&![self.action isEqual:@"playlist_get_tracks"]&&!self.stopped)[self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    if(!self.reorderIDs&&![self.action isEqual:@"playlist_list"]&&![self.action isEqual:@"playlist_get_tracks"]&&!self.stopped)[self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
     completionHandler(self.stopped?NSURLSessionResponseCancel:NSURLSessionResponseAllow);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data{
@@ -151,7 +159,7 @@ static NSDictionary *FMParameters(NSString *string){
         [self.client URLProtocol:self didLoadData:self.received];[self.received setLength:0];
         [self.client URLProtocol:self didLoadData:data];
     }
-    else if([self.action isEqual:@"playlist_list"]){if(self.received.length+data.length>8*1024*1024){[self.task cancel];return;}[self.received appendData:data];}
+    else if(self.reorderIDs||[self.action isEqual:@"playlist_list"]){if(self.received.length+data.length>(self.reorderIDs?128*1024:8*1024*1024)){[self.task cancel];return;}[self.received appendData:data];}
     else[self.client URLProtocol:self didLoadData:data];
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error{
@@ -172,6 +180,19 @@ static NSDictionary *FMParameters(NSString *string){
             } else {
                 self.finished=YES; [self.client URLProtocol:self didReceiveResponse:self.response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
                 [self.client URLProtocol:self didLoadData:self.received];[self.client URLProtocolDidFinishLoading:self];
+            }
+        }else if (self.reorderIDs && !error) {
+            id body=[NSJSONSerialization JSONObjectWithData:self.received options:0 error:nil];
+            NSInteger status=[(NSHTTPURLResponse *)self.response statusCode];
+            NSError *saveError=nil;
+            if (status>=200 && status<300 && [body isKindOfClass:NSDictionary.class] && [body[@"code"] integerValue]==200 &&
+                ![FMLXMCLocalStore.sharedStore saveNativeListOrder:self.reorderIDs replacing:self.observedListKeys error:&saveError]) {
+                [self deliver:@{@"code":@500,@"data":@NO,@"msg":saveError.localizedDescription?:@"请刷新资料库后重试。"}];
+            } else {
+                self.finished=YES;
+                [self.client URLProtocol:self didReceiveResponse:self.response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+                if (!self.stopped) [self.client URLProtocol:self didLoadData:self.received];
+                if (!self.stopped) [self.client URLProtocolDidFinishLoading:self];
             }
         }else if(error)[self fail:error];else{self.finished=YES;[self.client URLProtocolDidFinishLoading:self];}
     }[session finishTasksAndInvalidate];self.session=nil;

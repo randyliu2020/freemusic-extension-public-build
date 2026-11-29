@@ -75,8 +75,9 @@ int main(void) { @autoreleasepool {
     TestReplayOrdering();
     NSArray *all=@[@"128k",@"flac",@"320k",@"flac24bit",@"unsupported",@"flac"];
     Check([[FMQualityResolver orderedQualitiesForPlatform:@"qq" supportedQualities:all] isEqual:@[@"flac24bit",@"flac",@"320k",@"128k"]],@"quality intersection is unique highest to lowest");
-    Check([[FMQualityResolver orderedQualitiesForPlatform:@"kg" supportedQualities:all] isEqual:@[@"128k"]],@"Kugou is standard only");
-    Check([FMQualityResolver orderedQualitiesForPlatform:@"qs" supportedQualities:all].count==0,@"unsupported platform has no candidate");
+    Check([[FMQualityResolver orderedQualitiesForPlatform:@"kg" supportedQualities:all] isEqual:@[@"flac24bit",@"flac",@"320k",@"128k"]],@"Kugou tries all track-eligible qualities");
+    Check([[FMQualityResolver orderedQualitiesForPlatform:@"qs" supportedQualities:@[@"128k",@"192k",@"320k"]] isEqual:@[@"320k",@"192k",@"128k"]],@"MusicFree quality ladder honors declared tiers");
+    Check([FMQualityResolver orderedQualitiesForPlatform:@"unknown" supportedQualities:all].count==0,@"unsupported platform has no candidate");
     __block NSUInteger calls=0, callbacks=0; __block NSURL *result; __block NSString *quality; __block NSError *error;
     NSMutableArray *attempted=NSMutableArray.array;
     FMQualityResolver *session=Session(all,35,^BOOL{ return YES; },^dispatch_block_t(NSString *q,NSTimeInterval limit,FMQualityAttemptCompletion done){

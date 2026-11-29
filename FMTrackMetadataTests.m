@@ -48,6 +48,24 @@ int main(void){@autoreleasepool{
     FMTrackMetadataObserveResponse(@{@"server":@"kg",@"id":@"abcdef",@"title":@"K song",@"_types":@{@"flac":@{@"hash":@"quality-hash"}}});
     track=FMTrackMetadataForParameters(@{@"id":@"ABCDEF"},@"kg");
     Check([track[@"name"] isEqual:@"K song"]&&[track[@"hash"] isEqual:@"ABCDEF"]&&[track[@"_types"][@"flac"][@"hash"] isEqual:@"quality-hash"],@"Kugou identity casing and per-quality hash are preserved");
+    NSString *baseHash=@"00112233445566778899AABBCCDDEEFF";
+    NSString *losslessHash=@"12345678123456781234567812345678";
+    FMTrackMetadataObserveResponse(@{@"source":@"kg",@"name":@"Authored multi-tier track",
+        @"meta":@{@"songId":@"catalog-id",@"hash":baseHash,@"_qualitys":@{@"flac":@{@"hash":losslessHash}},
+                  @"qualitys":@[@{@"type":@"flac",@"size":@4096}]}});
+    FMTrackMetadataObserveResponse(@{@"server":@"kg",@"id":baseHash,@"title":@"Same recording",
+        @"types":@[@{@"type":@"320k",@"size":@123},@{@"type":@"flac",@"ext":@"flac"}]});
+    track=FMTrackMetadataForParameters(@{@"id":baseHash},@"kg");
+    Check([track[@"songmid"] isEqual:@"catalog-id"] && [track[@"hash"] isEqual:baseHash],@"catalog ID survives later observations whose only identity is the native base hash");
+    NSDictionary *lossless=track[@"_types"][@"flac"];
+    Check([lossless[@"hash"] isEqual:losslessHash] && [lossless[@"size"] isEqual:@4096] &&
+        [lossless[@"ext"] isEqual:@"flac"] && [track[@"types"] containsObject:lossless],@"sparse quality arrays and partial updates retain the same track's hash and size");
+    NSArray *offers=@[@"flac24bit",@"flac",@"320k",@"128k"];
+    Check([FMTrackQualities(@"kg",track,offers) isEqual:@[@"flac",@"128k"]] &&
+        [FMTrackQualities(@"tx",track,offers) isEqual:offers],@"Kugou requires the specific quality hash for higher audio tiers");
+    FMTrackMetadataObserveResponse(@{@"server":@"qs",@"id":@"7234567890123456789",@"title":@"Fixture local title",@"artist":@"Fixture singer"});
+    track=FMTrackMetadataForParameters(@{@"id":@"7234567890123456789"},@"qishui");
+    Check([track[@"songmid"] isEqual:@"7234567890123456789"] && [track[@"singer"] isEqual:@"Fixture singer"],@"MusicFree source retains the long native ID exactly");
     FMTrackMetadataObserveResponse(@{@"data":@[@{@"server":@"qq",@"id":@"bad",@"title":NSNull.null,@"cookie":@"bad"},@{@"server":@"qq",@"id":@"valid",@"title":@"Valid",@"types":@[@{@"type":@"unknown",@"hash":@"bad"},@"invalid"]}]});
     track=FMTrackMetadataForParameters(@{@"id":@"valid"},@"tx");
     Check([track[@"types"] count]==0,@"malformed and unsupported quality items are rejected");

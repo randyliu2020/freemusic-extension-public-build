@@ -30,27 +30,26 @@ static NSString *const FMXActivationPending = @"FMX.sourceActivationPending";
 
 // Keep activation, UI and route selection aligned with metadata this host can supply.
 static NSArray<NSString *> *FMXRoutableQualities(NSDictionary *manifest, NSString *source) {
-    if (![@[@"wy", @"tx", @"kg"] containsObject:source]) return @[];
+    if (!source.length || ![@[@"wy", @"tx", @"kg", @"qs"] containsObject:source]) return @[];
     NSArray *advertised = manifest[@"sources"][source][@"qualitys"];
     if (![advertised isKindOfClass:NSArray.class]) return @[];
-    if ([source isEqual:@"kg"]) return [advertised containsObject:@"128k"] ? @[@"128k"] : @[];
     NSMutableArray *supported = NSMutableArray.array;
-    for (NSString *quality in @[@"128k", @"320k", @"flac", @"flac24bit"])
+    for (NSString *quality in @[@"128k", @"192k", @"320k", @"flac", @"flac24bit"])
         if ([advertised containsObject:quality]) [supported addObject:quality];
     return supported;
 }
 
 static NSArray<NSString *> *FMXRoutableSourceNames(NSDictionary *manifest) {
     NSMutableArray *names = NSMutableArray.array;
-    NSDictionary *labels = @{@"wy":@"网易云", @"tx":@"QQ", @"kg":@"酷狗（标准音质）"};
-    for (NSString *source in @[@"wy", @"tx", @"kg"])
+    NSDictionary *labels = @{@"wy":@"网易云", @"tx":@"QQ", @"kg":@"酷狗", @"qs":@"汽水"};
+    for (NSString *source in @[@"wy", @"tx", @"kg", @"qs"])
         if (FMXRoutableQualities(manifest, source).count) [names addObject:labels[source]];
     return names;
 }
 
 static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
     NSMutableSet *servers = NSMutableSet.set;
-    for (NSString *source in @[@"wy", @"tx", @"kg"])
+    for (NSString *source in @[@"wy", @"tx", @"kg", @"qs"])
         if (FMXRoutableQualities(manifest, source).count)
             [servers addObject:[source isEqual:@"tx"] ? @"qq" : source];
     return servers;
@@ -172,7 +171,7 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
             [[FMReplayCache sharedCache] selectSourceFile:nil script:nil];
             FMPlaybackCacheSourceTransition(NSSet.set);
             self.status = error ? [@"初始化失败：" stringByAppendingString:error.localizedDescription]
-                : @"此音源没有本版可用平台：仅支持网易云、QQ 和酷狗基础音源，酷狗须含标准音质。";
+                : @"此音源没有本版可用平台：请选择支持网易云、QQ、酷狗或汽水的音源。";
         }
         else {
             // Native parsing may have filled caches while the new JS was still
@@ -236,11 +235,11 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 3 : section == 1 ? [FMXManager shared].files.count + 1 : (section == 2 || section == 3) ? 2 : 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return @[@"搜索", @"JS 音源", @"锁屏", @"音源状态", @"听歌记录"][section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"开启后，首页搜索汇总网易云、QQ、酷狗和汽水。单独搜索某个平台时，请关闭聚合搜索。汽水歌曲使用原 App 的播放方式。";
-    if (section == 1) return @"支持网易云、QQ 和酷狗的基础洛雪音源。酷狗 JS 使用标准音质；部分脚本需要额外歌曲信息或尚未支持的功能。仅启用你信任的脚本。";
+    if (section == 0) return @"开启后，首页搜索汇总网易云、QQ、酷狗和汽水。单独搜索某个平台时，请关闭聚合搜索。汽水歌曲可使用支持汽水的插件。";
+    if (section == 1) return @"支持洛雪格式，以及为汽水提供播放地址的 MusicFree 插件。酷狗根据歌曲已知的音质信息选档。仅启用你信任的脚本。";
     if (section == 2) return @"用当前封面在手机上生成轻微缩放的循环动画。系统需要时才生成；低电量或减少动态效果开启时显示静态封面。需要 iOS 26 或更高版本。";
     if (section == 4) return @"按实际听歌记录查看月度、年度偏好，只保存在本机。";
-    return @"扩展 v12。播放时优先读取这首歌的本地下载，其次使用当前音源下已缓存的完整音频。仅有播放地址时仍需联网。";
+    return @"扩展 v13。播放时优先读取这首歌的本地下载，其次使用当前音源下已缓存的完整音频。仅有播放地址时仍需联网。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
@@ -371,17 +370,34 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
 }
 @end
 
-static NSString *FMXLXSource(NSString *server) { if ([server isEqual:@"qq"]) return @"tx"; if ([server isEqual:@"wy"]) return @"wy"; if ([server isEqual:@"kg"]) return @"kg"; return nil; }
+static NSString *FMXLXSource(NSString *server) {
+    if (![server isKindOfClass:NSString.class]) return nil;
+    return @{@"qq":@"tx", @"tx":@"tx", @"wy":@"wy", @"kg":@"kg", @"qs":@"qs", @"qishui":@"qs"}[server];
+}
+// An ID-only selection after relaunch can lack a high-tier hash known at download time.
+static NSArray<NSString *> *FMXPlaybackQualities(NSArray *advertised, NSArray *resolvable,
+                                                  NSString *source, NSString *trackID, NSString *namespaceID) {
+    if (resolvable.count == advertised.count || !namespaceID.length) return resolvable;
+    FMReplayCache *cache = FMReplayCache.sharedCache;
+    NSMutableArray *playable = resolvable.mutableCopy;
+    for (NSString *quality in advertised) {
+        if ([resolvable containsObject:quality]) continue;
+        NSString *key = [cache keyForNamespace:namespaceID platform:source trackID:trackID quality:quality];
+        if (key && ([cache audioForKey:key] || [cache addressForKey:key])) [playable addObject:quality];
+    }
+    return playable.copy;
+}
 // Combine IDs and same-recording metadata without copying credentials from a parse request.
 static NSDictionary *FMXRecordingRequest(NSDictionary *parameters, NSDictionary *musicInfo) {
     NSMutableDictionary *track = [@{@"server":parameters[@"server"] ?: @"", @"id":parameters[@"id"] ?: @""} mutableCopy];
     NSDictionary *fields = @{@"title":@"name", @"singer":@"singer", @"album":@"albumName", @"isrc":@"isrc"};
     for (NSString *key in fields) {
-        id value = parameters[key] ?: musicInfo[fields[key]];
+        id value = parameters[key];
+        if (![value isKindOfClass:NSString.class] || ![value length]) value = musicInfo[fields[key]];
         if ([value isKindOfClass:NSString.class] && [value length]) track[key] = value;
     }
     id duration = parameters[@"duration"];
-    if ([duration isKindOfClass:NSNumber.class]) track[@"duration"] = duration;
+    if ([duration isKindOfClass:NSNumber.class] && [duration doubleValue] > 0 && [duration doubleValue] <= 604800) track[@"duration"] = duration;
     else {
         NSString *interval = musicInfo[@"interval"];
         NSArray *parts = [interval isKindOfClass:NSString.class] ? [interval componentsSeparatedByString:@":"] : nil;
@@ -401,7 +417,7 @@ static void FMXPlaybackStatus(LXSourceRuntime *runtime, NSString *identifier, NS
         if (manager.runtime != runtime) return;
         if (starting) manager.playbackRequest = identifier;
         if (![manager.playbackRequest isEqual:identifier]) return;
-        NSString *label = @{@"tx":@"QQ", @"wy":@"网易云", @"kg":@"酷狗"}[source];
+        NSString *label = @{@"tx":@"QQ", @"wy":@"网易云", @"kg":@"酷狗", @"qs":@"汽水"}[source];
         if (!label) return;
         manager.playbackStatus = [NSString stringWithFormat:@"%@：%@", label, state];
         [manager changed];
@@ -449,8 +465,10 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                 LXSourceRuntime *runtime = [FMXManager shared].runtime;
                 NSString *source = FMXLXSource(parameters[@"server"]);
                 BOOL directKugou = [request.URL.host.lowercaseString isEqual:@"m.kugou.com"];
-                NSArray *qualities = FMXRoutableQualities(runtime.manifest, source);
                 NSDictionary *info = FMTrackMetadataForParameters(parameters, source ?: parameters[@"server"]);
+                NSArray *advertised = FMXRoutableQualities(runtime.manifest, source);
+                NSArray *resolvable = FMTrackQualities(source, info, advertised);
+                NSArray *qualities = FMXPlaybackQualities(advertised,resolvable,source,parameters[@"id"],FMXManager.shared.replayNamespace);
                 NSDictionary *recording = FMXRecordingRequest(parameters, info);
                 if (!runtime || !source || !qualities.count) {
                     NSURL *local = [downloads lookupTrack:recording];
@@ -502,6 +520,7 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                 session = [[FMQualityResolver alloc] initWithPlatform:source supportedQualities:qualities timeout:budget
                     isCurrent:currentSource
                     resolve:^dispatch_block_t(NSString *quality, NSTimeInterval timeout, FMQualityAttemptCompletion resolved) {
+                        if (![resolvable containsObject:quality]) { resolved(nil,nil); return nil; }
                         FMXPlaybackStatus(runtime, diagnosticID, source, [NSString stringWithFormat:@"正在尝试 JS 音质 %@", quality], NO);
                         NSString *identifier = [runtime resolveIsolatedMusicURLForSource:source musicInfo:info quality:quality timeout:timeout completion:resolved];
                         return ^{ [runtime cancelRequestWithIdentifier:identifier]; };
@@ -550,7 +569,7 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                         [NSString stringWithFormat:@"%@:%@",source,parameters[@"id"]?:@""],
                         ^FMQualityResolver *{
                             // A download owns its own attempts; it must never consume the player's session.
-                            return [[FMQualityResolver alloc] initWithPlatform:source supportedQualities:qualities timeout:35
+                            return [[FMQualityResolver alloc] initWithPlatform:source supportedQualities:resolvable timeout:35
                                 isCurrent:^BOOL{return [FMXManager shared].runtime==runtime&&runtime.manifest!=nil;}
                                 resolve:^dispatch_block_t(NSString *quality,NSTimeInterval timeout,FMQualityAttemptCompletion resolved){
                                     NSString *identifier=[runtime resolveIsolatedMusicURLForSource:source musicInfo:info quality:quality timeout:timeout completion:resolved];
@@ -562,7 +581,11 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                         case FMQualityCandidateFromManualDownload: status=@"已使用本地下载"; break;
                         case FMQualityCandidateFromAudioCache: status=@"已命中当前音源的本地歌曲缓存"; break;
                         case FMQualityCandidateFromAddressCache: status=@"已复用当前音源的播放地址"; break;
-                        default: status=@"JS 已返回播放地址，实际音质将在播放后确认"; break;
+                        default:
+                            status = LXMusicFreeUsesSystemMediaHeaders(url)
+                                ? @"插件已返回地址并指定媒体请求头，当前使用 iOS 默认网络设置"
+                                : @"JS 已返回播放地址，实际音质将在播放后确认";
+                            break;
                     }
                     FMXPlaybackStatus(runtime, diagnosticID, source, status, NO);
                     // Plain URL responses deliberately contain no QMC metadata.
@@ -584,8 +607,12 @@ __attribute__((constructor)) static void FMXInitialize(void) {
         } canHandle:^BOOL(NSURLRequest *request, NSDictionary<NSString *,NSString *> *parameters) {
             NSString *source = FMXLXSource(parameters[@"server"]);
             NSDictionary *manifest = [FMXManager shared].runtime.manifest;
-            if (source && [parameters[@"id"] length] && FMXRoutableQualities(manifest, source).count) return YES;
             NSDictionary *info = FMTrackMetadataForParameters(parameters, source ?: parameters[@"server"]);
+            if (source && [parameters[@"id"] length]) {
+                NSArray *advertised = FMXRoutableQualities(manifest,source);
+                NSArray *resolvable = FMTrackQualities(source,info,advertised);
+                if (resolvable.count || FMXPlaybackQualities(advertised,resolvable,source,parameters[@"id"],FMXManager.shared.replayNamespace).count) return YES;
+            }
             return [FMPreferredDownloadStore.sharedStore lookupTrack:FMXRecordingRequest(parameters, info)] != nil;
         }];
         [FMExtensionProtocol install];

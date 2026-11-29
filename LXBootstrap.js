@@ -11,7 +11,7 @@
   delete g.__LXNative;
   delete g.__LXScriptInfo;
   const http = new Map(), timers = new Map(), resolutions = new Set();
-  let nextID = 0, handler, disposed = false, initialized = false, alerted = false;
+  let nextID = 0, handler, disposed = false, initialized = false, alerted = false, musicFree = false;
   const JSONParse = JSON.parse.bind(JSON), JSONStringify = JSON.stringify.bind(JSON);
   const validHTTP = value => typeof value === 'string' && /^https?:\/\/[^\s/]+/i.test(value);
   const errorText = value => value && value.message ? String(value.message) : String(value);
@@ -56,7 +56,7 @@
       for (const key of Object.keys(data.sources)) {
         // LX filters a multi-platform manifest to the host's supported sources.
         // An extra platform must not prevent its wy/tx/etc. entries from loading.
-        if (!['kw','kg','tx','wy','mg','local'].includes(key)) continue;
+        if (!['kw','kg','tx','wy','mg','qs','local'].includes(key)) continue;
         const s = data.sources[key];
         if (!s || s.type !== 'music' || !Array.isArray(s.actions) || !s.actions.includes('musicUrl') || !Array.isArray(s.qualitys)) throw new Error('Invalid source manifest: ' + key);
         if (s.qualitys.some(q => typeof q !== 'string' || q.length > 32)) throw new Error('Invalid quality');
@@ -64,7 +64,7 @@
       }
       if (!Object.keys(sources).length) throw new Error('No supported sources');
       initialized = true;
-      bridge.send('inited', JSONStringify({sources}));
+      bridge.send('inited', JSONStringify(musicFree ? {sources, protocol:'musicfree'} : {sources}));
     } else if (event === 'updateAlert') {
       if (alerted) return Promise.resolve();
       if (!data || typeof data.log !== 'string') throw new Error('updateAlert.log must be a string');
@@ -139,6 +139,108 @@
     return id;
   }
   function clearTimer(id) { id = String(id); if (timers.delete(id)) bridge.cancelTimer(id); }
+  // MusicFree uses a CommonJS export and different quality names. Keep its
+  // host arguments local to the plugin so ordinary LX/UMD scripts see their
+  // original environment, including the absence of a Node module loader.
+  const musicFreeQualities = Object.freeze({ '128k':'low', '320k':'standard', flac:'high', flac24bit:'super' });
+  function musicFreePlatform(label) {
+    if (typeof label !== 'string') return;
+    const platforms = { qs:/汽水|\b(?:qs|qishui)\b/i, tx:/QQ音乐|\b(?:qq|tx)\b/i, kg:/酷狗|\b(?:kg|kugou)\b/i,
+      wy:/网易|\b(?:wy|netease)\b/i, kw:/酷我|\b(?:kw|kuwo)\b/i, mg:/咪咕|\b(?:mg|migu)\b/i };
+    const keys = Object.keys(platforms).filter(key => platforms[key].test(label));
+    return keys.length === 1 ? keys[0] : undefined;
+  }
+  // JavaScriptCore has no browser AbortController. MusicFree plugins use this
+  // subset to cancel a fetch when their own timeout fires.
+  class MusicFreeAbortController {
+    constructor() {
+      const listeners = new Set();
+      let aborted = false;
+      this.signal = {
+        get aborted() { return aborted; },
+        addEventListener(type, listener) { if (type === 'abort') listeners.add(listener); },
+        removeEventListener(type, listener) { if (type === 'abort') listeners.delete(listener); }
+      };
+      this.abort = () => {
+        if (aborted) return;
+        aborted = true;
+        const callbacks = [...listeners];
+        listeners.clear();
+        callbacks.forEach(callback => callback.call(this.signal, {type:'abort', target:this.signal}));
+      };
+    }
+  }
+  function requestPromise(url, options, signal) {
+    return new Promise((resolve, reject) => {
+      const headers = {};
+      for (const [name, value] of Object.entries(options.headers || {})) {
+        if (/^user-agent$/i.test(name)) continue; // Use this app's own networking identity.
+        headers[name] = value;
+      }
+      let cancel;
+      const onAbort = () => {
+        if (cancel) cancel();
+        reject(new Error('Request aborted'));
+      };
+      if (signal && signal.aborted) { onAbort(); return; }
+      cancel = request(url, {...options, headers}, (error, response) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (error) reject(error); else resolve(response);
+      });
+      if (signal) signal.addEventListener('abort', onAbort, {once:true});
+    });
+  }
+  const musicFreeAxios = Object.freeze({
+    async get(url, options = {}) {
+      const response = await requestPromise(url, {method:'GET', headers:options.headers,
+        timeout:options.timeout, responseType:options.responseType}, options.signal);
+      const status = response.statusCode;
+      const acceptable = typeof options.validateStatus === 'function' ? options.validateStatus(status) : status >= 200 && status < 300;
+      const data = options.responseType === 'arraybuffer' ? bytes(response.body).buffer : response.body;
+      const result = {data, status, statusText:response.statusMessage, headers:response.headers};
+      if (!acceptable) throw Object.assign(new Error('HTTP ' + status), {response:result});
+      return result;
+    }
+  });
+  async function musicFreeFetch(url, options = {}) {
+    const response = await requestPromise(url, {method:options.method, headers:options.headers,
+      body:options.body, binary:true, timeout:20000}, options.signal);
+    const data = bytes(response.body);
+    const status = response.statusCode;
+    return { ok:status >= 200 && status < 300, status, statusText:response.statusMessage, url:response.url,
+      headers:{get: key => {
+        const field = Object.keys(response.headers || {}).find(name => name.toLowerCase() === String(key).toLowerCase());
+        return field === undefined ? null : response.headers[field];
+      }},
+      text:async () => bufToString(data, 'utf8'), json:async () => JSONParse(bufToString(data, 'utf8')),
+      arrayBuffer:async () => data.slice().buffer };
+  }
+  function installMusicFree(factory) {
+    const module = {exports:{}};
+    const requirePlugin = name => { if (name === 'axios') return musicFreeAxios; return unsupported('module ' + name); };
+    factory(module, module.exports, requirePlugin, requirePlugin, musicFreeFetch, MusicFreeAbortController);
+    if (initialized && typeof handler === 'function') return;
+    const plugin = module.exports;
+    if (!plugin || typeof plugin.getMediaSource !== 'function') throw new Error('MusicFree plugin has no getMediaSource method');
+    const source = musicFreePlatform(plugin.platform);
+    if (!source) throw new Error('MusicFree plugin does not identify a single supported music platform');
+    musicFree = true;
+    handler = async event => {
+      const incoming = event.info.musicInfo;
+      const id = incoming.songmid || incoming.id || incoming.hash;
+      const item = { id, platform:plugin.platform, title:incoming.name || incoming.title || '',
+        artist:incoming.singer || incoming.artist || '', album:incoming.albumName || incoming.album || '',
+        artwork:incoming.img || incoming.pic || '', duration:incoming.duration };
+      if (!id || event.source !== source) throw new Error('MusicFree request is missing a matching song identity');
+      const media = await plugin.getMediaSource(item, musicFreeQualities[event.info.type]);
+      if (typeof media === 'string') return {url:media};
+      if (!media || typeof media !== 'object') throw new Error('MusicFree plugin did not return a media URL');
+      const fields = Object.keys(media.headers || {});
+      if (fields.some(name => !/^user-agent$/i.test(name))) throw new Error('MusicFree 媒体地址要求额外请求头，当前播放器不支持');
+      return {url:media.url, systemHeaders:fields.length > 0};
+    };
+    sendSync('inited', {sources:{[source]:{name:plugin.platform, type:'music', actions:['musicUrl'], qualitys:Object.keys(musicFreeQualities)}}});
+  }
   const lx = {
     version: '2.0.0', env: 'mobile', currentScriptInfo: Object.freeze(info || {}),
     EVENT_NAMES: Object.freeze({inited:'inited', request:'request', updateAlert:'updateAlert'}),
@@ -170,6 +272,7 @@
   // Native calls these only on the context's serial queue. Native state remains
   // authoritative; a source cannot gain filesystem/credential APIs by replacing them.
   Object.defineProperties(g, {
+    __FMInstallMusicFree: {value: installMusicFree},
     __LXHTTPDone: {value(id, error, responseJSON) {
       const cb = http.get(id); if (!cb || disposed) return; http.delete(id);
       if (error) cb(new Error(error), null, null);
@@ -189,17 +292,18 @@
       timer.callback(...timer.args);
     }},
     __LXResolve: {value(id, payloadJSON) {
-      if (!initialized || disposed || !handler) { bridge.resolve(id, '', 'Source is not initialized'); return; }
+      if (!initialized || disposed || !handler) { bridge.resolve(id, '', 'Source is not initialized', false); return; }
       resolutions.add(id);
       try {
         const result = handler(JSONParse(payloadJSON));
         if (!result || typeof result.then !== 'function') throw new Error('LX request handler must return a Promise');
-        Promise.resolve(result).then(url => {
+        Promise.resolve(result).then(result => {
           if (!resolutions.delete(id) || disposed) return;
-          if (!validHTTP(url)) { bridge.resolve(id, '', 'Source returned an invalid music URL'); return; }
-          bridge.resolve(id, url, '');
-        }, error => { if (resolutions.delete(id) && !disposed) bridge.resolve(id, '', errorText(error)); });
-      } catch (error) { if (resolutions.delete(id)) bridge.resolve(id, '', errorText(error)); }
+          const url = musicFree ? result.url : result;
+          if (!validHTTP(url)) { bridge.resolve(id, '', 'Source returned an invalid music URL', false); return; }
+          bridge.resolve(id, url, '', musicFree && result.systemHeaders === true);
+        }, error => { if (resolutions.delete(id) && !disposed) bridge.resolve(id, '', errorText(error), false); });
+      } catch (error) { if (resolutions.delete(id)) bridge.resolve(id, '', errorText(error), false); }
     }},
     __LXCancelResolve: {value(id) { resolutions.delete(id); }},
     __LXDispose: {value() { disposed = true; handler = null; http.clear(); timers.clear(); resolutions.clear(); }}

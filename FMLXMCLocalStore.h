@@ -21,7 +21,9 @@ FOUNDATION_EXPORT NSNotificationName const FMLXMCLocalImportDidFinish;
 - (NSArray<NSDictionary *> *)editorPlaylists;
 - (nullable NSArray<NSDictionary *> *)editorTracks:(NSString *)playlistKey;
 - (BOOL)renameEditorPlaylist:(NSString *)key title:(NSString *)title error:(NSError **)error;
-- (BOOL)saveEditorListOrder:(NSArray<NSString *> *)keys error:(NSError **)error;
+- (BOOL)saveEditorListOrder:(NSArray<NSString *> *)keys replacing:(NSArray<NSString *> *)observed error:(NSError **)error;
+/// Commit an original Library reorder after its cloud portion has succeeded.
+- (BOOL)saveNativeListOrder:(NSArray<NSString *> *)identifiers replacing:(NSArray<NSString *> *)observed error:(NSError **)error;
 - (BOOL)saveEditorTracks:(NSArray<NSString *> *)desired replacing:(NSArray<NSString *> *)observed
                  playlist:(NSString *)key error:(NSError **)error;
 - (NSDictionary *)mergeTracks:(NSDictionary *)response playlistID:(NSString *)identifier;

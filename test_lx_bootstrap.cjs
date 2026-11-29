@@ -13,7 +13,7 @@ function harness() {
     cancelHTTP: id => cancelled.push(id),
     timer: (id, delay, repeat) => timers.set(id,{delay,repeat}),
     cancelTimer: id => timers.delete(id),
-    resolve: (id, url, error) => resolved.push({id,url,error}),
+    resolve: (id, url, error, systemHeaders) => resolved.push(systemHeaders ? {id,url,error,systemHeaders} : {id,url,error}),
     codec: (operation, value, encoding) => {
       if (!['utf8','utf-8','base64','hex'].includes(encoding)) return {error:'Unsupported buffer encoding'};
       return operation === 'decode' ? {bytes:[...Buffer.from(value,encoding)]} : {value:Buffer.from(value).toString(encoding)};
@@ -107,6 +107,67 @@ async function authenticatedQQFixture() {
   assert.equal(fallback.requests.reduce((sum,request)=>sum+request.options.timeout,0),28000,
     'two sequential session attempts plus two parse attempts can require a 28-second outer budget');
 }
+async function musicFreeFixture() {
+  const h = harness();
+  h.run(`__FMInstallMusicFree(function(module,exports,require,__musicfree_require,fetch,AbortController) {
+    const axios = require('axios');
+    if (axios !== __musicfree_require('axios')) throw Error('module exports differ');
+    module.exports = {
+      platform:'示例音乐-汽水',
+      async getMediaSource(item, quality) {
+        if (item.id !== '9007199254740993123' || item.title !== 'Test Tone' || item.artist !== 'Fixture') throw Error('track identity lost');
+        if (quality === 'low') return 'https://media.invalid/tone.wav';
+        if (quality === 'standard') return {url:'https://media.invalid/tone.wav',headers:{'X-Fixture-Required':'yes'}};
+        if (quality === 'super') {
+          const ctrl = new AbortController();
+          const response = await fetch('https://catalog.invalid/item',{signal:ctrl.signal});
+          const text = await response.text();
+          if (!response.ok || response.headers.get('content-type') !== 'application/json') throw Error('fetch response mismatch');
+          return {url:JSON.parse(text).url};
+        }
+        const response = await axios.get('https://catalog.invalid/item', {timeout:5000,headers:{'User-Agent':'Fixture UA',Accept:'application/json'},validateStatus:s=>s<400});
+        return {url:response.data.url,headers:{'User-Agent':'Fixture UA'}};
+      }
+    };
+  })`);
+  assert.deepEqual(h.events[0][1].sources.qs.qualitys,['128k','320k','flac','flac24bit']);
+  assert.equal(h.events[0][1].protocol,'musicfree');
+  const musicInfo = {songmid:'9007199254740993123',name:'Test Tone',singer:'Fixture'};
+  const media = {url:'https://media.invalid/tone.wav'};
+  const resolve = async type => {
+    h.context.__LXResolve(type,JSON.stringify({source:'qs',action:'musicUrl',info:{type,musicInfo}}));
+    await tick();
+  };
+  await resolve('flac');
+  assert.deepEqual(h.requests[0].options.headers,{Accept:'application/json'});
+  assert.equal(h.requests[0].options.timeout,5000);
+  h.context.__LXHTTPDone(h.requests[0].id,'',JSON.stringify({statusCode:200,headers:{},body:media}));
+  await tick();
+  assert.deepEqual(h.resolved[0],{id:'flac',url:media.url,error:'',systemHeaders:true});
+  await resolve('flac24bit');
+  assert.equal(h.requests[1].options.binary,true);
+  h.context.__LXHTTPDone(h.requests[1].id,'',JSON.stringify({statusCode:200,headers:{'Content-Type':'application/json'},bodyBase64:Buffer.from(JSON.stringify(media)).toString('base64')}));
+  await tick();
+  assert.equal(h.resolved[1].url,media.url);
+  await resolve('128k'); assert.equal(h.resolved[2].url,media.url);
+  await resolve('320k'); assert.match(h.resolved[3].error,/额外请求头/);
+  for (const label of ['无平台声明','QQ音乐-汽水']) {
+    assert.throws(()=>harness().run("__FMInstallMusicFree(module => { module.exports = {platform:"+JSON.stringify(label)+",getMediaSource(){}} })"),/single supported/);
+  }
+  assert.throws(()=>harness().run("__FMInstallMusicFree((m,e,require)=>require('fs'))"),/Unsupported LX API/);
+  const aborting = harness();
+  aborting.run(`__FMInstallMusicFree((module,exports,require,r,fetch,AbortController) => {
+    module.exports = {platform:'汽水',async getMediaSource() {
+      const controller = new AbortController();
+      const pending = fetch('https://fixture.invalid/slow',{signal:controller.signal});
+      controller.abort(); controller.abort(); return pending;
+    }};
+  })`);
+  aborting.context.__LXResolve('abort',JSON.stringify({source:'qs',action:'musicUrl',info:{type:'128k',musicInfo}}));
+  await tick();
+  assert.deepEqual(aborting.cancelled,['1']);
+  assert.match(aborting.resolved[0].error,/aborted/);
+}
 (async () => {
   const h = harness();
   assert.equal(h.run('typeof __LXNative'), 'undefined');
@@ -117,8 +178,8 @@ async function authenticatedQQFixture() {
   assert.equal(h.run('lx.version'), '2.0.0');
   assert.equal(h.run('lx.currentScriptInfo.rawScript'),'fixture');
   const extended = harness();
-  assert.equal(extended.run("typeof lx.send('inited',{sources:{wy:{type:'music',actions:['musicUrl'],qualitys:['128k']},qs:{type:'music',actions:['musicUrl'],qualitys:['128k']}}}).then"),'function');
-  assert.deepEqual(Object.keys(extended.events[0][1].sources),['wy']);
+  assert.equal(extended.run("typeof lx.send('inited',{sources:Object.fromEntries(['wy','qs','unknown'].map(key=>[key,{type:'music',actions:['musicUrl'],qualitys:['128k']}]))}).then"),'function');
+  assert.deepEqual(Object.keys(extended.events[0][1].sources),['wy','qs']);
   assert.equal(extended.run("typeof lx.on('request',()=>Promise.resolve('https://fixture.invalid/late-handler')).then"),'function');
   assert.equal(h.run("lx.utils.buffer.bufToString(lx.utils.buffer.from('中文😀'), 'base64')"), Buffer.from('中文😀').toString('base64'));
   assert.equal(h.run("lx.utils.buffer.bufToString(lx.utils.buffer.from('e4b8ade69687', 'hex'))"), '中文');
@@ -197,5 +258,6 @@ async function authenticatedQQFixture() {
   h.run('__LXDispose()');assert.throws(()=>h.run("lx.request('https://fixture.invalid',{},()=>{})"),/invalidated/);
   assert.throws(()=>h.run("setTimeout(()=>{},10)"),/invalidated/);
   await authenticatedQQFixture();
+  await musicFreeFixture();
   console.log('PASS: LX bootstrap fixture contract (no real source/network)');
 })().catch(error=>{console.error(error);process.exitCode=1});

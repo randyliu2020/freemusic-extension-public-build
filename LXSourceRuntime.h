@@ -3,6 +3,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString * const LXSourceRuntimeErrorDomain;
+/// The MusicFree plugin specified a media User-Agent and the caller uses iOS defaults.
+FOUNDATION_EXPORT BOOL LXMusicFreeUsesSystemMediaHeaders(NSURL * _Nullable URL);
 typedef void (^LXSourceLoadCompletion)(NSDictionary * _Nullable manifest, NSError * _Nullable error);
 typedef void (^LXSourceURLCompletion)(NSURL * _Nullable URL, NSError * _Nullable error);
 

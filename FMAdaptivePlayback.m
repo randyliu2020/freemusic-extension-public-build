@@ -4,6 +4,7 @@
 #import "FMPlaybackQualityDisplay.h"
 #import "FMPlaybackSequence.h"
 #import "FMReplayCache.h"
+#import "FMPreferredDownloadStore.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <math.h>
 #import <string.h>
@@ -220,6 +221,29 @@ void FMAdaptivePlaybackSourceTransition(void) {
     for(FMAdaptiveBinding *binding in FMBindings.objectEnumerator.allObjects){FMRetire(binding,YES);FMCanceledCount++;}
     [FMBindings removeAllObjects];
 }
+// "Local downloads" can create a native player without a resolver registration.
+// Bind its *registered* file to the same recovery/intent/seek machinery. The
+// first request here happens only after that actual player's I/O failure.
+static FMAdaptiveRegistration *FMNativeDownloadRegistration(NSURL *file) {
+    if (!file.isFileURL) return nil;
+    FMPreferredDownloadStore *store = FMPreferredDownloadStore.sharedStore;
+    NSDictionary *track = [store registeredTrackForNativeFile:file];
+    if (!track) return nil;
+    NSUInteger selection = store.playbackSelection;
+    FMQualityResolver *session = [[FMQualityResolver alloc] initWithPlatform:track[@"server"] supportedQualities:@[] timeout:5
+        isCurrent:^BOOL { return store.playbackSelection == selection; }
+        resolve:^dispatch_block_t(NSString *quality, NSTimeInterval timeout, FMQualityAttemptCompletion done) { done(nil,nil); return nil; }];
+    session.preferredDownload = ^NSURL *{
+        [store rejectURL:file forSelection:selection];
+        return [store lookupTrack:track];
+    };
+    session.rejectPreferredDownload = ^(NSURL *failed) { [store rejectURL:failed forSelection:selection]; };
+    FMAdaptiveRegistration *entry = [FMAdaptiveRegistration new];
+    entry.session = session;
+    entry.trackKey = [NSString stringWithFormat:@"%@:%@",track[@"server"],track[@"id"]];
+    entry.quality = @"local";
+    return entry;
+}
 void FMAdaptiveNativeDidSetup(id manager,AVPlayer *player) {
     FMState();
     if(!FMImageAllowed||!NSThread.isMainThread||!manager||!player)return;
@@ -229,7 +253,8 @@ void FMAdaptiveNativeDidSetup(id manager,AVPlayer *player) {
     // registration. Protect the actual file bound to every newly installed item.
     if (URL.isFileURL) [FMReplayCache.sharedCache protectAudio:URL forPlaybackItem:item];
     FMAdaptiveRegistration *entry=URL ? FMURLs[URL.absoluteString] : nil;
-    if(entry && (entry.ambiguous || NSProcessInfo.processInfo.systemUptime-entry.created>600))entry=nil;
+    if (!entry) entry=FMNativeDownloadRegistration(URL);
+    else if(entry.ambiguous || NSProcessInfo.processInfo.systemUptime-entry.created>600)entry=nil;
     FMAdaptiveBinding *old=[FMBindings objectForKey:manager];
     if(entry.continuation && entry.continuation!=old)entry=nil;
     FMAdaptiveBinding *binding=entry.continuation;

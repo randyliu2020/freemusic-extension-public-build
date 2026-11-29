@@ -63,11 +63,13 @@ BOOL (^sameObjects)(NSArray *,NSArray *)=^BOOL(NSArray *a,NSArray *b) {
             refresh();
             for (UIBarButtonItem *button in AllToolbarItems(library.navigationItem))
                 if ([button.accessibilityIdentifier isEqual:@"FMX.library.editPlaylists"]) { editorButton=button; break; }
-            return editorButton.enabled && editorButton.target && editorButton.action;
+            return [editorButton.title isEqual:@"管理歌单"] && editorButton.enabled && editorButton.target && editorButton.action;
         },4),@"Recognized Library root exposes a working native playlist editor button");
         Main(^{Check([UIApplication.sharedApplication sendAction:editorButton.action to:editorButton.target from:editorButton forEvent:nil],
                       @"The actual Library toolbar item dispatches its registered action");});
-        Check(Until(^BOOL{editor=visibleTitle(@"管理歌单");return [editor isKindOfClass:UITableViewController.class]&&editor.navigationItem.leftBarButtonItem!=nil;},4),
+        Check(Until(^BOOL{editor=visibleTitle(@"管理歌单");if (![editor isKindOfClass:UITableViewController.class]) return NO;
+            UITableView *table=((UITableViewController *)editor).tableView;
+            return table.editing && table.allowsSelectionDuringEditing && editor.navigationItem.leftBarButtonItem!=nil;},4),
               @"Library action presents the real playlist editor");
         Main(^{UIBarButtonItem *done=editor.navigationItem.leftBarButtonItem;
             [UIApplication.sharedApplication sendAction:done.action to:done.target from:done forEvent:nil];});

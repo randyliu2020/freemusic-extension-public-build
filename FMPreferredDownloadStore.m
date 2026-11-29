@@ -4,9 +4,31 @@
 #import <AVFoundation/AVFoundation.h>
 #import <errno.h>
 #import <math.h>
+#import <stdio.h>
 
 static NSArray *FMFileStamp(struct stat value) {
     return @[@(value.st_dev), @(value.st_ino), @(value.st_size), @(value.st_mtimespec.tv_sec), @(value.st_mtimespec.tv_nsec)];
+}
+
+static NSString *FMDirectoryPath(NSURL *directory) {
+    NSString *path = directory.path.stringByStandardizingPath;
+    return [path hasPrefix:@"/private/var/"] ? [path substringFromIndex:8] : path;
+}
+
+// Re-signing or an update can change the container UUID. Accept the old URL
+// only as a track identity. Always reopen under the current container roots.
+static BOOL FMFormerContainerDirectory(NSString *path, NSString *current) {
+    NSArray *a = path.pathComponents, *b = current.pathComponents;
+    if (a.count != b.count) return NO;
+    BOOL different = NO;
+    for (NSUInteger i=0; i<a.count; i++) {
+        if ([a[i] isEqual:b[i]]) continue;
+        if (different || i == 0 || i+1 >= a.count || ![b[i-1] isEqual:@"Application"] ||
+            ![@[@"Library",@"Documents"] containsObject:b[i+1]] ||
+            ![[NSUUID alloc] initWithUUIDString:a[i]] || ![[NSUUID alloc] initWithUUIDString:b[i]]) return NO;
+        different = YES;
+    }
+    return different;
 }
 
 static BOOL FMAudioDurationFits(double seconds, id declaration) {
@@ -62,7 +84,7 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
 }
 
 @implementation FMPreferredDownloadStore {
-    NSURL *_index, *_legacy, *_downloads, *_assets, *_legacyAudio;
+    NSURL *_index, *_legacy, *_downloads, *_assets, *_legacyAudio, *_hints;
     NSURL *_lastIndex;
     NSArray *_indexStamp, *_registeredRows;
     NSDictionary *_byID, *_byAlias;
@@ -90,6 +112,7 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
         _legacyAudio = [caches URLByAppendingPathComponent:@"MusicCache" isDirectory:YES];
         _downloads = [documents URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
         _assets = [support URLByAppendingPathComponent:@"DownloadAssets" isDirectory:YES];
+        _hints = [caches URLByAppendingPathComponent:@"FreeMusicDownloadFormatHints" isDirectory:YES];
         _matches = [NSCache new]; _matches.countLimit = 512;
         _audioChecks = [NSCache new]; _audioChecks.countLimit = 512;
         _directoryNames = [NSCache new]; _directoryNames.countLimit = 8;
@@ -138,44 +161,100 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
 // A case-insensitive volume can open an opaque QQ MID using a different
 // spelling. Check the actual directory entry, and let the caller try the
 // explicitly allowed alternate spellings of a 32-digit Kugou hash.
-- (BOOL)hasExactFilename:(NSURL *)file {
-    NSURL *directory = file.URLByDeletingLastPathComponent;
+- (NSDictionary *)directoryEntries:(NSURL *)directory {
     struct stat stamp;
-    if (lstat(directory.fileSystemRepresentation,&stamp) || !S_ISDIR(stamp.st_mode)) return NO;
+    if (lstat(directory.fileSystemRepresentation,&stamp) || !S_ISDIR(stamp.st_mode)) return nil;
     NSArray *key = @[directory, FMFileStamp(stamp), @(stamp.st_ctimespec.tv_sec), @(stamp.st_ctimespec.tv_nsec)];
-    NSSet *names = [_directoryNames objectForKey:key];
-    if (!names) {
-        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory.path error:nil];
-        if (!entries) return NO;
-        names = [NSSet setWithArray:entries];
-        [_directoryNames setObject:names forKey:key];
+    NSDictionary *cached = [_directoryNames objectForKey:key];
+    if (cached) return cached;
+    NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory.path error:nil];
+    if (!entries) return nil;
+    NSMutableDictionary *variants = [NSMutableDictionary dictionary];
+    for (NSString *name in entries) {
+        NSString *ext = name.pathExtension.lowercaseString;
+        if (![ext isEqual:@"media"] && ([name.pathExtension isEqual:ext] || ![FMDAExtensions() containsObject:ext])) continue;
+        NSString *base = name.stringByDeletingPathExtension;
+        NSMutableArray *group = variants[base];
+        if (!group) variants[base] = group = [NSMutableArray array];
+        [group addObject:name];
     }
-    return [names containsObject:file.lastPathComponent];
+    for (NSMutableArray *group in variants.allValues) [group sortUsingSelector:@selector(compare:)];
+    cached = @{@"names":[NSSet setWithArray:entries], @"variants":variants};
+    [_directoryNames setObject:cached forKey:key];
+    return cached;
 }
 
-- (BOOL)validate:(NSURL *)file duration:(id)duration {
+- (NSURL *)sourceForHint:(NSURL *)hint {
+    NSURL *dir = hint.URLByDeletingLastPathComponent;
+    if (![FMDirectoryPath(dir.URLByDeletingLastPathComponent) isEqual:FMDirectoryPath(_hints)]) return nil;
+    NSUInteger root = [@[@"0",@"1",@"2"] indexOfObject:dir.lastPathComponent];
+    if (root == NSNotFound || ![FMDAExtensions() containsObject:hint.pathExtension]) return nil;
+    struct stat s;
+    if (lstat(hint.fileSystemRepresentation,&s) || !S_ISLNK(s.st_mode)) return nil;
+    NSURL *sourceDir = @[_downloads,_assets,_legacyAudio][root];
+    return [sourceDir URLByAppendingPathComponent:hint.lastPathComponent.stringByDeletingPathExtension];
+}
+
+// A symbolic alias supplies AVURLAsset with its container hint without consuming
+// another copy of the download. Removing the user's file also breaks the alias.
+- (NSURL *)hintForFile:(NSURL *)file extension:(NSString *)extension {
+    NSArray *roots = @[_downloads,_assets,_legacyAudio];
+    NSUInteger root = [roots indexOfObject:file.URLByDeletingLastPathComponent];
+    if (root == NSNotFound) return nil;
+    NSURL *dir = [_hints URLByAppendingPathComponent:@(root).stringValue isDirectory:YES];
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (![files createDirectoryAtURL:_hints withIntermediateDirectories:YES attributes:nil error:nil] || !FMDADirectory(_hints) ||
+        ![files createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil] || !FMDADirectory(dir)) return nil;
+    NSURL *hint = [dir URLByAppendingPathComponent:[file.lastPathComponent stringByAppendingPathExtension:extension]];
+    NSString *dest = [files destinationOfSymbolicLinkAtPath:hint.path error:nil];
+    if ([dest isEqual:file.path]) return hint;
+    if (!dest) return symlink(file.fileSystemRepresentation,hint.fileSystemRepresentation) == 0 ? hint : nil;
+    // An app update can move the sandbox. Replace only an alias in our cache.
+    NSURL *temp = [dir URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    if (symlink(file.fileSystemRepresentation,temp.fileSystemRepresentation)) return nil;
+    if (rename(temp.fileSystemRepresentation,hint.fileSystemRepresentation) == 0) return hint;
+    unlink(temp.fileSystemRepresentation);
+    return nil;
+}
+
+- (NSURL *)playableFile:(NSURL *)file duration:(id)duration {
     struct stat stamp;
-    if (!FMDARegular(file, &stamp) || ![self hasExactFilename:file]) return NO;
+    if (!FMDARegular(file,&stamp) || ![[self directoryEntries:file.URLByDeletingLastPathComponent][@"names"] containsObject:file.lastPathComponent]) return nil;
     NSArray *version = FMFileStamp(stamp);
-    if ([_rejected[file] isEqual:version]) return NO;
-    [_rejected removeObjectForKey:file];
-    NSArray *key = @[file, version, duration ?: NSNull.null];
-    NSNumber *verified = [_audioChecks objectForKey:key];
-    if (!verified) {
-        BOOL playable = NO;
-        @try { playable = FMReadAudioEnds(file, duration); }
-        @catch (__unused NSException *exception) { playable = NO; }
-        if (!playable) {
-            @try { playable = FMReadPlayerAsset(file, duration); }
-            @catch (__unused NSException *exception) { playable = NO; }
-        }
-        if (!FMDARegular(file, &stamp) || ![version isEqual:FMFileStamp(stamp)]) return NO;
-        // iOS can make a registered file temporarily unreadable without
-        // changing its stamp. A failed probe must not poison later selections.
-        verified = @(playable);
-        if (playable) [_audioChecks setObject:verified forKey:key];
+    NSArray *formatKey = @[@"format",file,version];
+    id format = [_audioChecks objectForKey:formatKey];
+    if (!format) {
+        NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:file error:nil];
+        NSData *prefix = [handle readDataUpToLength:64 error:nil];
+        [handle closeAndReturnError:nil];
+        if (!prefix.length) return nil;
+        format = FMDAAudioExtension(prefix) ?: NSNull.null;
+        [_audioChecks setObject:format forKey:formatKey];
     }
-    return verified.boolValue;
+    NSString *ext = file.pathExtension.lowercaseString;
+    BOOL opaque = [ext isEqual:@"media"];
+    if (opaque && format == NSNull.null) return nil;
+    BOOL mismatch = format != NSNull.null && ![format isEqual:ext] &&
+        !([format isEqual:@"m4a"] && [ext isEqual:@"mp4"]) &&
+        !([format isEqual:@"aiff"] && [@[@"aif",@"aifc"] containsObject:ext]);
+    NSURL *candidate = mismatch ? [self hintForFile:file extension:format] : file;
+    if (candidate && [_rejected[candidate] isEqual:version]) return nil;
+    // An ID3 tag can precede several codecs. If the guessed suffix fails to
+    // decode, preserve a valid registered file whose original suffix is usable.
+    NSMutableArray *options = [NSMutableArray array];
+    if (candidate) [options addObject:candidate];
+    if (mismatch && !opaque) [options addObject:file];
+    for (NSURL *option in options) {
+        if ([_rejected[option] isEqual:version]) continue;
+        NSArray *key = @[@"playable",file,version,duration ?: NSNull.null,option];
+        if ([_audioChecks objectForKey:key]) return option;
+        BOOL playable = NO;
+        @try { playable = (!mismatch && FMReadAudioEnds(option,duration)) || FMReadPlayerAsset(option,duration); }
+        @catch (__unused NSException *exception) { playable = NO; }
+        if (!FMDARegular(file,&stamp) || ![version isEqual:FMFileStamp(stamp)]) return nil;
+        if (playable) { [_audioChecks setObject:@YES forKey:key]; return option; }
+    }
+    return nil;
 }
 
 - (NSURL *)fileForRow:(NSDictionary *)row request:(NSDictionary *)request {
@@ -205,15 +284,28 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     // Application Support. A replacement native download retires its old CAF.
     if (FMDADirectory(_assets)) for (NSString *base in bases) {
         NSURL *decoded = [_assets URLByAppendingPathComponent:[base stringByAppendingString:@"_playback.caf"]];
-        if ([self validate:decoded duration:duration]) return decoded;
+        NSURL *playable = [self playableFile:decoded duration:duration];
+        if (playable) return playable;
     }
     // Old manually registered media can still be in Library/Caches/MusicCache.
     // Reach it only from a matching downloaded_tracks.json record.
     for (NSURL *root in @[_downloads, _assets, _legacyAudio]) {
         if (!FMDADirectory(root)) continue;
-        for (NSString *base in bases) for (NSString *ext in FMDAExtensions()) {
-            NSURL *file = [root URLByAppendingPathComponent:[base stringByAppendingPathExtension:ext]];
-            if ([self validate:file duration:duration]) return file;
+        NSDictionary *entries = [self directoryEntries:root];
+        NSSet *names = entries[@"names"];
+        for (NSString *base in bases) {
+            for (NSString *ext in FMDAExtensions()) {
+                NSString *name = [base stringByAppendingPathExtension:ext];
+                if (![names containsObject:name]) continue;
+                NSURL *playable = [self playableFile:[root URLByAppendingPathComponent:name] duration:duration];
+                if (playable) return playable;
+            }
+            // Preserve the spelling of opaque song IDs, including on a
+            // case-insensitive volume. Only the extension can vary in case.
+            for (NSString *name in entries[@"variants"][base]) {
+                NSURL *playable = [self playableFile:[root URLByAppendingPathComponent:name] duration:duration];
+                if (playable) return playable;
+            }
         }
     }
     return nil;
@@ -251,6 +343,52 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     return [self lookupTrack:@{@"server":server ?: @"", @"id":trackID ?: @""}];
 }
 
+- (NSDictionary *)registeredTrackForNativeFile:(NSURL *)file {
+    if (!file.isFileURL) return nil;
+    file = [self sourceForHint:file] ?: file;
+    NSString *name = file.lastPathComponent;
+    NSString *ext = name.pathExtension.lowercaseString;
+    if (![FMDAExtensions() containsObject:ext] && ![ext isEqual:@"media"]) return nil;
+    NSString *path = FMDirectoryPath(file.URLByDeletingLastPathComponent);
+    NSURL *dir = nil;
+    BOOL relocated = NO;
+    for (NSURL *current in @[_downloads,_assets,_legacyAudio]) {
+        NSString *directory = FMDirectoryPath(current);
+        if ([path isEqual:directory]) { dir = current; break; }
+        if (FMFormerContainerDirectory(path,directory)) { dir = current; relocated = YES; break; }
+    }
+    if (!dir) return nil;
+    @synchronized (self) {
+        if (!relocated) {
+            NSURL *owned = [dir URLByAppendingPathComponent:name];
+            struct stat stamp;
+            if (lstat(owned.fileSystemRepresentation,&stamp) == 0) {
+                if (!S_ISREG(stamp.st_mode) || ![[self directoryEntries:dir][@"names"] containsObject:name]) return nil;
+            } else if (errno != ENOENT) return nil;
+            // The host may remember a previous suffix after a format-correct
+            // replacement. The registry and current validated media own recovery.
+        }
+        [self refreshIndex];
+        NSString *base = name.stringByDeletingPathExtension;
+        NSArray *bases = @[base];
+        if ([dir isEqual:_assets] && [name hasSuffix:@"_playback.caf"])
+            bases = @[base,[base substringToIndex:base.length-@"_playback".length]];
+        NSMutableSet *found = [NSMutableSet set];
+        for (NSString *value in bases) {
+            NSRange split = [value rangeOfString:@"_"];
+            if (!split.length) continue;
+            NSString *platform = FMDASource([value substringToIndex:split.location]);
+            NSString *identifier = FMDownloadLookupID(platform,[value substringFromIndex:NSMaxRange(split)]);
+            if (!platform || !identifier) continue;
+            NSArray *key = @[platform,identifier];
+            NSArray *rows = _byID[key] ?: _byAlias[key];
+            if (rows.count == 1) [found addObject:rows.firstObject];
+            else if (rows.count > 1) return nil;
+        }
+        return found.count == 1 ? found.anyObject : nil;
+    }
+}
+
 - (NSUInteger)beginPlaybackSelection {
     @synchronized (self) {
         [_rejected removeAllObjects];
@@ -267,7 +405,16 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     @synchronized (self) {
         if (selection != _playbackSelection) return;
         struct stat stamp;
-        if (FMDARegular(URL, &stamp)) _rejected[URL] = FMFileStamp(stamp);
+        NSURL *source = [self sourceForHint:URL] ?: URL;
+        for (NSURL *root in @[_downloads,_assets,_legacyAudio]) {
+            if (![FMDirectoryPath(root) isEqual:FMDirectoryPath(source.URLByDeletingLastPathComponent)]) continue;
+            NSURL *owned = [root URLByAppendingPathComponent:source.lastPathComponent];
+            if (FMDARegular(owned,&stamp)) {
+                NSURL *key = [source isEqual:URL] ? owned : URL;
+                _rejected[key] = FMFileStamp(stamp);
+            }
+            break;
+        }
     }
 }
 @end

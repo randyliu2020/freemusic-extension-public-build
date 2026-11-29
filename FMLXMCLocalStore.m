@@ -97,6 +97,17 @@ static BOOL FMEditFail(NSError **error, NSString *message) {
     if (error) *error=FMLocalError(55,message);
     return NO;
 }
+// Replace only the slots belonging to visible rows. Other accounts and
+// temporarily unavailable cloud playlists recover their positions on return.
+static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
+    NSSet *visible=[NSSet setWithArray:keys];
+    NSMutableArray *merged=[NSMutableArray arrayWithCapacity:MAX(previous.count,keys.count)];
+    NSUInteger position=0;
+    for (NSString *key in previous)
+        [merged addObject:[visible containsObject:key] ? keys[position++] : key];
+    while (position<keys.count) [merged addObject:keys[position++]];
+    return merged;
+}
 @interface FMLXMCLocalStore ()
 @property(nonatomic,strong) NSURL *directory;
 @property(nonatomic,strong) NSRecursiveLock *lock;
@@ -107,6 +118,7 @@ static BOOL FMEditFail(NSError **error, NSString *message) {
 @property(nonatomic) NSUInteger commits,failedCommits,cancelled,overwrites,copies;
 @property(nonatomic,copy) NSArray<NSDictionary *> *editorCloudLists;
 @property(nonatomic,strong) NSCache<NSString *, NSArray *> *editorCloudTracks;
+- (BOOL)nativeListOrder:(NSArray *)ids replacing:(NSArray *)observed commit:(BOOL)commit error:(NSError **)error;
 @end
 @implementation FMLXMCLocalStore
 + (instancetype)sharedStore{
@@ -241,13 +253,13 @@ static BOOL FMEditFail(NSError **error, NSString *message) {
             for(NSString *key in self.plans.allKeys){NSMutableDictionary *plan=self.plans[key];if([plan[@"id"] isEqual:identifier]&&[plan[@"phase"] isEqual:@"created"]){return [self importBulk:[incoming isKindOfClass:NSArray.class]?incoming:@[] plan:plan key:key];}}
         }
         if([action isEqual:@"playlist_reorder"]){
-            NSArray *ids=[parameters[@"ids"] componentsSeparatedByString:@","];NSMutableArray *local=[NSMutableArray array];NSUInteger cloudCount=0;
-            for(NSString *text in ids){if([self ownsPlaylistID:text])[local addObject:FMInteger(text)];else cloudCount++;}
-            if(!local.count)return nil;
-            if(local.count!=[self.state[@"playlists"] count]||[NSSet setWithArray:local].count!=local.count)return FMReply(NO,nil,@"本机歌单列表已变化，请刷新后重试。");
-            NSMutableArray *rows=[NSMutableArray array];for(NSNumber *number in local){NSDictionary *row=[self row:number];if(!row)return FMReply(NO,nil,@"本机歌单排序无效。");[rows addObject:row];}
-            NSError *error=nil;[self commitRows:rows nextRecord:[self.state[@"nextRecord"] longLongValue] error:&error];
-            if(error)return FMReply(NO,nil,error.localizedDescription);return cloudCount?nil:FMReply(YES,@YES,nil);
+            NSArray *ids=[parameters[@"ids"] componentsSeparatedByString:@","];
+            BOOL hasCloud=NO;
+            for (NSString *identifier in ids) if (FMInteger(identifier).longLongValue>0) { hasCloud=YES; break; }
+            NSError *error=nil;
+            BOOL valid=[self nativeListOrder:ids replacing:[self.editorPlaylists valueForKey:@"key"] commit:!hasCloud error:&error];
+            if (!valid) return FMReply(NO,nil,error.localizedDescription);
+            return hasCloud ? nil : FMReply(YES,@YES,nil);
         }
         if([action isEqual:@"playlist_del_track"]){NSNumber *record=FMInteger(parameters[@"record_id"]?:parameters[@"id"]);if(![self ownsRecordID:record.stringValue])return nil;
             for(NSDictionary *row in self.state[@"playlists"])for(NSDictionary *track in row[@"tracks"])if([track[@"record_id"] isEqual:record]){
@@ -408,23 +420,57 @@ static BOOL FMEditFail(NSError **error, NSString *message) {
         return [self saveEdit:prefs key:key order:nil error:error];
     } @finally { [self.lock unlock]; }
 }
-- (BOOL)saveEditorListOrder:(NSArray *)keys error:(NSError **)error {
+- (BOOL)saveEditorListOrder:(NSArray *)keys replacing:(NSArray *)observed error:(NSError **)error {
     [self.lock lock];
     @try {
         NSArray *existing=[self.editorPlaylists valueForKey:@"key"];
-        if(!FMEditUnique(keys,1500) || keys.count!=existing.count ||
+        if(![existing isEqual:observed] || !FMEditUnique(keys,1500) || keys.count!=existing.count ||
            ![[NSSet setWithArray:keys] isEqualToSet:[NSSet setWithArray:existing]]) return FMEditFail(error,@"歌单列表已变化，请刷新后重试。");
-        // A cloud outage or a different account can temporarily hide lists.
-        // Reorder the visible slots, retaining the stored positions of others.
-        NSSet *visible=[NSSet setWithArray:keys];
-        NSMutableArray *merged=[NSMutableArray array];NSUInteger position=0;
-        for(NSString *previous in self.state[@"editor"][@"order"]) {
-            if ([visible containsObject:previous]) [merged addObject:keys[position++]];
-            else [merged addObject:previous];
-        }
-        while(position<keys.count) [merged addObject:keys[position++]];
+        NSArray *merged=FMListOrderWithKeys(self.state[@"editor"][@"order"],keys);
         return [self saveEdit:nil key:nil order:merged error:error];
     } @finally { [self.lock unlock]; }
+}
+- (BOOL)nativeListOrder:(NSArray *)ids replacing:(NSArray *)observed commit:(BOOL)commit error:(NSError **)error {
+    NSArray *library=self.editorPlaylists;
+    if (![[library valueForKey:@"key"] isEqual:observed] || !ids.count || ids.count>1500 ||
+        [NSSet setWithArray:ids].count!=ids.count) return FMEditFail(error,@"歌单列表已变化，请刷新后重试。");
+    NSMutableDictionary *byID=[NSMutableDictionary dictionary];
+    for (NSDictionary *item in library) {
+        NSString *identifier=[item[@"id"] description];
+        if (byID[identifier]) return FMEditFail(error,@"歌单标识重复，请刷新后重试。");
+        byID[identifier]=item[@"key"];
+    }
+    NSMutableArray *keys=[NSMutableArray array], *localRows=[NSMutableArray array];
+    NSMutableDictionary *localByID=[NSMutableDictionary dictionary];
+    for (NSDictionary *row in self.state[@"playlists"]) localByID[row[@"id"]]=row;
+    for (NSString *identifier in ids) {
+        NSNumber *number=FMInteger(identifier);
+        if (!number || !number.longLongValue) return FMEditFail(error,@"歌单排序无效。");
+        if (number.longLongValue<0) {
+            NSDictionary *row=localByID[number];
+            if (!row) return FMEditFail(error,@"本机歌单已变化，请刷新后重试。");
+            [localRows addObject:row];
+        }
+        // Without a current cloud response its owner is unknown. The original
+        // account endpoint still receives that ID, but no local alias is made.
+        if (byID[identifier]) [keys addObject:byID[identifier]];
+    }
+    if (localRows.count && localRows.count!=localByID.count) return FMEditFail(error,@"本机歌单列表已变化，请刷新后重试。");
+    if (!commit || !keys.count) return YES;
+    NSArray *previous=self.state[@"editor"][@"order"] ?: observed;
+    NSArray *order=FMListOrderWithKeys(previous,keys);
+    NSMutableDictionary *meta=[self.state[@"editor"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    meta[@"order"]=order;
+    NSMutableDictionary *next=[self.state mutableCopy];
+    next[@"editor"]=meta;
+    if (localRows.count) next[@"playlists"]=localRows;
+    next[@"revision"]=@([self.state[@"revision"] unsignedLongLongValue]+1);
+    return [self persist:next error:error];
+}
+- (BOOL)saveNativeListOrder:(NSArray *)identifiers replacing:(NSArray *)observed error:(NSError **)error {
+    [self.lock lock];
+    @try { return [self nativeListOrder:identifiers replacing:observed commit:YES error:error]; }
+    @finally { [self.lock unlock]; }
 }
 - (BOOL)saveEditorTracks:(NSArray *)desired replacing:(NSArray *)observed playlist:(NSString *)key error:(NSError **)error {
     [self.lock lock];

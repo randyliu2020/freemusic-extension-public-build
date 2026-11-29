@@ -70,7 +70,7 @@ static NSString *FMNativeBasename(NSString *trackKey) {
     NSRange separator=[trackKey rangeOfString:@":"];
     if(separator.location==NSNotFound || !separator.location)return nil;
     NSString *source=[trackKey substringToIndex:separator.location],*identifier=[trackKey substringFromIndex:separator.location+1];
-    NSString *native=@{@"tx":@"qq",@"wy":@"wy",@"kg":@"kg"}[source];
+    NSString *native=@{@"tx":@"qq",@"wy":@"wy",@"kg":@"kg",@"qs":@"qs"}[source];
     if(!native || !identifier.length || identifier.length>256 || [identifier containsString:@"/"] || [identifier containsString:@"\\"] || [identifier containsString:@"\0"])return nil;
     return [NSString stringWithFormat:@"%@_%@",native,identifier];
 }

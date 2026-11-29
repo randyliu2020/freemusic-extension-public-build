@@ -1,4 +1,5 @@
 #import "FMJSDownloadCoordinator.h"
+#import "FMDownloadFiles.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <math.h>
@@ -21,28 +22,6 @@ static NSError *FMJDValidationError(NSError *error,NSString *stage) {
 }
 static NSString *FMJDHeader(NSHTTPURLResponse *response,NSString *name) {
     for(id key in response.allHeaderFields) if([[key description] caseInsensitiveCompare:name]==NSOrderedSame) return [response.allHeaderFields[key] description];
-    return nil;
-}
-// AVFoundation uses local filename extensions when opening some audio files.
-// Only an internally selected suffix is used: never a server-supplied filename.
-// This is a decoder hint, not acceptance; every file still has to decode to EOF.
-static NSString *FMJDAudioExtension(NSData *prefix) {
-    const uint8_t *p=prefix.bytes;NSUInteger n=prefix.length;
-    if(n>=12 && !memcmp(p,"RIFF",4) && !memcmp(p+8,"WAVE",4))return @"wav";
-    if(n>=4 && !memcmp(p,"fLaC",4))return @"flac";
-    if(n>=12 && !memcmp(p+4,"ftyp",4)){
-        uint32_t size=((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
-        if(size==1 || size>=12)return @"m4a";
-    }
-    if(n>=10 && !memcmp(p,"ID3",3) && p[3]<0xff && !(p[6]&0x80) && !(p[7]&0x80) && !(p[8]&0x80) && !(p[9]&0x80))return @"mp3";
-    if(n>=7 && p[0]==0xff && (p[1]&0xf6)==0xf0 && ((p[2]>>2)&15)<=12){
-        NSUInteger frameLength=((NSUInteger)(p[3]&3)<<11)|((NSUInteger)p[4]<<3)|(p[5]>>5);
-        if(frameLength>=7)return @"aac";
-    }
-    if(n>=4 && p[0]==0xff && (p[1]&0xe0)==0xe0 && ((p[1]>>3)&3)!=1 && ((p[1]>>1)&3)!=0
-       && ((p[2]>>4)&15)>0 && ((p[2]>>4)&15)<15 && ((p[2]>>2)&3)!=3)return @"mp3";
-    if(n>=12 && !memcmp(p,"FORM",4) && (!memcmp(p+8,"AIFF",4) || !memcmp(p+8,"AIFC",4)))return @"aiff";
-    if(n>=4 && !memcmp(p,"caff",4))return @"caf";
     return nil;
 }
 static NSString *FMJDMIMEExtension(NSString *mime) {
@@ -72,7 +51,7 @@ static NSString *FMJDInspectPayload(NSURL *file, NSHTTPURLResponse *response, ui
     if(!failure){
         NSFileHandle *handle=[NSFileHandle fileHandleForReadingFromURL:file error:&failure];
         NSData *prefix=[handle readDataUpToLength:512 error:&failure];[handle closeAndReturnError:nil];
-        extension=FMJDAudioExtension(prefix);
+        extension=FMDAAudioExtension(prefix);
         NSString *text=[[NSString alloc] initWithData:prefix encoding:NSUTF8StringEncoding];
         text=[[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
         if([text hasPrefix:@"#extm3u"] || [text hasPrefix:@"[playlist]"] || [text hasPrefix:@"<?xml"] || [text hasPrefix:@"<mpd"])

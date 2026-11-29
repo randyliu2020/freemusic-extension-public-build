@@ -165,11 +165,60 @@
                 });
             } @finally {Main(^{[session cancel];transition();if(fixture)stop((__bridge void *)fixture);fixture=nil;});}
         }
+        // The original Downloads screen may construct a local AVPlayer directly,
+        // without registering a resolver URL. Both files belong to this fixture.
+        NSFileManager *files=NSFileManager.defaultManager;
+        NSURL *support=[files URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+        NSURL *docs=[files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+        NSURL *downloads=[docs URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
+        NSURL *index=[support URLByAppendingPathComponent:@"downloaded_tracks.json"];
+        NSString *identifier=NSUUID.UUID.UUIDString;
+        NSString *base=[@"qq_" stringByAppendingString:identifier];
+        NSURL *badFile=[downloads URLByAppendingPathComponent:[base stringByAppendingPathExtension:@"mp3"]];
+        NSURL *opaque=[downloads URLByAppendingPathComponent:[base stringByAppendingPathExtension:@"media"]];
+        NSURL *authored=SmokeWriteQualityWave();
+        NSData *previous=[NSData dataWithContentsOfURL:index];
+        __block id localFixture=nil;
+        @try {
+            Check(![files fileExistsAtPath:index.path] || previous,@"Can read active fixture registry");
+            NSArray *rows=previous ? [NSJSONSerialization JSONObjectWithData:previous options:0 error:nil] : @[];
+            Check([rows isKindOfClass:NSArray.class],@"Simulator download registry is readable");
+            rows=[rows arrayByAddingObject:@{@"server":@"qq",@"id":identifier,@"duration":@3}];
+            Check([files createDirectoryAtURL:support withIntermediateDirectories:YES attributes:nil error:nil] &&
+                  [files createDirectoryAtURL:downloads withIntermediateDirectories:YES attributes:nil error:nil] &&
+                  [[NSJSONSerialization dataWithJSONObject:rows options:0 error:nil] writeToURL:index atomically:YES] &&
+                  [@"authored invalid media" writeToURL:badFile atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+                  [files copyItemAtURL:authored toURL:opaque error:nil],@"Create registered corrupt and misnamed authored local media");
+            Main(^{
+                localFixture=CFBridgingRelease(create());
+                // Intentionally skip registerURL: exercise the unmediated native path.
+                start((__bridge void *)localFixture,(__bridge void *)badFile);
+            });
+            Check(Until(^BOOL{
+                NSDictionary *state=CFBridgingRelease(copyState((__bridge void *)localFixture));
+                AVPlayer *player=CFBridgingRelease(copyPlayer((__bridge void *)localFixture));
+                return [state[@"actual_failures"] integerValue]>0 && [state[@"setups"] integerValue]==2 &&
+                       [state[@"native_failures"] integerValue]==0 && player.currentItem.status==AVPlayerItemStatusReadyToPlay &&
+                       player.rate>0 && CMTimeGetSeconds(player.currentTime)>0.25;
+            },12),failureDetails(@"Direct native local failure recovers and advances through a registered WAV with an opaque filename",localFixture,nil));
+            Main(^{
+                NSDictionary *state=CFBridgingRelease(copyState((__bridge void *)localFixture));
+                NSURL *selected=[NSURL URLWithString:state[@"url"]];
+                Check(selected.isFileURL && [selected.pathExtension isEqual:@"wav"] &&
+                      [[NSData dataWithContentsOfURL:selected] isEqual:[NSData dataWithContentsOfURL:authored]] &&
+                      [files fileExistsAtPath:opaque.path] && [files fileExistsAtPath:badFile.path],
+                      @"Recovered genuine local audio without altering the original files");
+            });
+        } @finally {
+            Main(^{transition();if(localFixture)stop((__bridge void *)localFixture);localFixture=nil;});
+            if(previous)[previous writeToURL:index atomically:YES];else [files removeItemAtURL:index error:nil];
+            for(NSURL *path in @[badFile,opaque,authored])[files removeItemAtURL:path error:nil];
+        }
         __block NSDictionary *numbers;
         Main(^{numbers=diagnostics();});
         return @{@"actual_corrupt_media_failures":@(realFailures),@"real_lower_media_playback_successes":@(successes),
             @"paused_state_cases":@(pausedChecks),@"source_or_track_cancellation_cases":@(cancelChecks),
-            @"production":numbers ?: @{},@"synthetic_failure_notifications":@NO,@"external_network_used":@NO,
+            @"direct_native_offline_recovery":@YES,@"production":numbers ?: @{},@"synthetic_failure_notifications":@NO,@"external_network_used":@NO,
             @"swift_url_and_self_abi_verified":@YES,@"original_app_runtime_verified":@NO,
             @"midstream_seek_recovery_tested":@NO};
     } @finally {Main(^{

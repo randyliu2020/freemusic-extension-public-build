@@ -42,10 +42,8 @@ static BOOL FMQValidURL(NSURL *URL) {
 }
 - (FMQualityCandidateOrigin)lastCandidateOrigin { return _lastCandidateOrigin; }
 + (NSArray<NSString *> *)orderedQualitiesForPlatform:(NSString *)platform supportedQualities:(NSArray<NSString *> *)supportedQualities {
-    NSArray *order;
-    if ([platform isEqualToString:@"kg"]) order = @[@"128k"];
-    else if ([@[@"wy", @"tx", @"qq"] containsObject:platform]) order = @[@"flac24bit", @"flac", @"320k", @"128k"];
-    else return @[];
+    if (![@[@"wy", @"tx", @"qq", @"kg", @"qs"] containsObject:platform]) return @[];
+    NSArray *order = @[@"flac24bit", @"flac", @"320k", @"192k", @"128k"];
     NSMutableArray *result = NSMutableArray.array;
     for (NSString *quality in order) if ([supportedQualities containsObject:quality]) [result addObject:quality];
     return [result copy];

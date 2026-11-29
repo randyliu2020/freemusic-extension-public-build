@@ -36,7 +36,8 @@ static void FMEditNativeRefresh(UIView *root) {
         self.navigationItem.rightBarButtonItems=@[self.editButtonItem,rename];
     } else {
         self.title=@"管理歌单";
-        self.navigationItem.rightBarButtonItem=self.editButtonItem;
+        self.tableView.allowsSelectionDuringEditing=YES;
+        [self setEditing:YES animated:NO];
         self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
     }
 }
@@ -72,7 +73,7 @@ static void FMEditNativeRefresh(UIView *root) {
             }];
         }
     }
-    self.editButtonItem.enabled=self.rows.count>0;
+    if (self.playlist) self.editButtonItem.enabled=self.rows.count>0;
     [self.tableView reloadData];
 }
 - (void)showFailure:(NSError *)error {
@@ -96,7 +97,7 @@ static void FMEditNativeRefresh(UIView *root) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (self.playlist && !self.rows) return self.loadMessage?:@"暂时无法读取歌曲";
     if (!self.rows.count) return self.playlist ? @"这张歌单暂时没有歌曲。" : @"资料库还没有歌单。";
-    return self.playlist ? @"点“编辑”可拖动歌曲排序或从歌单移除。改动仅保存在此设备。" : @"点歌单可修改名称和歌曲，点“编辑”可拖动歌单排序。";
+    return self.playlist ? @"点“编辑”可拖动歌曲排序或从歌单移除。改动仅保存在此设备。" : @"拖动右侧手柄调整歌单顺序，点歌单可修改名称和歌曲。排序保存在本机。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[tableView dequeueReusableCellWithIdentifier:@"playlist.edit.row"];
@@ -109,12 +110,13 @@ static void FMEditNativeRefresh(UIView *root) {
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [tableView deselectRowAtIndexPath:path animated:YES];if (self.playlist || self.editing) return;
+    [tableView deselectRowAtIndexPath:path animated:YES];if (self.playlist) return;
     FMPlaylistEditController *next=[[FMPlaylistEditController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     next.library=self.library; next.playlist=self.rows[path.row];
     [self.navigationController pushViewController:next animated:YES];
 }
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)path { return YES; }
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)path { return self.playlist!=nil; }
 - (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)path { return self.rows.count>1; }
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)path {
     return self.playlist ? UITableViewCellEditingStyleDelete : UITableViewCellEditingStyleNone;
@@ -124,7 +126,7 @@ static void FMEditNativeRefresh(UIView *root) {
     NSError *error=nil; FMLXMCLocalStore *store=FMLXMCLocalStore.sharedStore;
     NSArray *keys=[desired valueForKey:@"key"];
     BOOL saved=self.playlist ? [store saveEditorTracks:keys replacing:[self.rows valueForKey:@"key"] playlist:self.playlist[@"key"] error:&error] :
-        [store saveEditorListOrder:keys error:&error];
+        [store saveEditorListOrder:keys replacing:[self.rows valueForKey:@"key"] error:&error];
     if (!saved) { [self reloadRows];[self showFailure:error]; return NO; }
     self.rows=desired; return YES;
 }
@@ -165,7 +167,7 @@ void FMPlaylistEditorAttach(UIViewController *libraryRoot) {
         launcher=[FMPlaylistEditorLauncher new];launcher.owner=libraryRoot;
         objc_setAssociatedObject(item,&FMEditorLauncherKey,launcher,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    UIBarButtonItem *button=existing?:[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"list.bullet.indent"]
+    UIBarButtonItem *button=existing?:[[UIBarButtonItem alloc] initWithTitle:@"管理歌单"
         style:UIBarButtonItemStylePlain target:launcher action:@selector(open:)];
     button.accessibilityLabel=@"管理歌单";button.accessibilityIdentifier=@"FMX.library.editPlaylists";
     if (@available(iOS 16.0,*)) {

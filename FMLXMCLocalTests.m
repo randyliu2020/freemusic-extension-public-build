@@ -120,6 +120,7 @@ static int StartServer(void){int listener=socket(AF_INET,SOCK_STREAM,0);struct s
         BOOL list=[raw containsString:@"action=playlist_list"],cloudImport=[raw containsString:@"action=import_playlist"];int mode=atomic_load(&listMode);
         if(list&&mode==2){close(client);return;}
         NSDictionary *payload=list?@{@"code":@200,@"data":@[@{@"id":@77,@"title":@"Existing cloud playlist",@"user_id":@42,@"count":@3}]}:cloudImport?@{@"code":@200,@"data":@{@"title":@"Original platform import",@"tracks":@[]}}:@{@"code":@200,@"data":@YES};
+        if (mode==3 && [head containsString:@"action=playlist_reorder"]) payload=@{@"code":@503,@"data":@NO};
         NSData *body=JSON(payload);NSString *header=[NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",(unsigned long)body.length];SendAll(client,[header dataUsingEncoding:NSUTF8StringEncoding]);if(list&&mode==1)usleep(6000000);SendAll(client,body);close(client);
     }});}});return listener;
 }
@@ -184,7 +185,21 @@ int main(int argc,const char *argv[]){@autoreleasepool{
     NSArray *beforeReorder=Tracks(identifier);NSString *recordIDs=[NSString stringWithFormat:@"%@,%@",beforeReorder[1][@"record_id"],beforeReorder[0][@"record_id"]];NSDictionary *reordered=Fetch(@"playlist_tracks_reorder",@{@"playlist_id":identifier.stringValue,@"record_ids":recordIDs});
     Check([reordered[@"data"] isEqual:@YES]&&[Tracks(identifier).firstObject[@"id"] isEqual:beforeReorder.lastObject[@"id"]],@"original_track_reorder_route_persists_local_order");
     NSDictionary *deletedTrack=Fetch(@"playlist_del_track",@{@"record_id":[Tracks(identifier).firstObject[@"record_id"] description]});Check([deletedTrack[@"data"] isEqual:@YES]&&Tracks(identifier).count==1,@"original_track_delete_route_updates_local_playlist");
-    BOOL reordersPassed=YES;for(NSUInteger attempt=0;attempt<8;attempt++){NSNumber *firstID=attempt%2?copyID:identifier,*lastID=attempt%2?identifier:copyID;NSDictionary *orderedLists=Fetch(@"playlist_reorder",@{@"ids":[NSString stringWithFormat:@"%@,%@,77",firstID,lastID]});BOOL correct=[orderedLists[@"data"] isEqual:@YES]&&[fixtureStore.nativePlaylists.firstObject[@"id"] isEqual:firstID];reordersPassed&=correct;if(!correct)NSLog(@"Reorder attempt %lu response %@ expected %@ actual %@",(unsigned long)attempt,orderedLists,firstID,fixtureStore.nativePlaylists.firstObject[@"id"]);}
+    BOOL reordersPassed=YES;
+    for (NSUInteger attempt=0;attempt<8;attempt++) {
+        // First exercise an unknown cloud owner, then the real mixed Library.
+        if (attempt==1) Fetch(@"playlist_list",@{});
+        if (attempt==7) atomic_store(&listMode,3);
+        NSNumber *firstID=attempt%2?copyID:identifier, *lastID=attempt%2?identifier:copyID;
+        NSArray *before=[fixtureStore.editorPlaylists valueForKey:@"id"];
+        NSDictionary *result=Fetch(@"playlist_reorder",@{@"ids":[NSString stringWithFormat:@"%@,77,%@",firstID,lastID]});
+        NSArray *after=[fixtureStore.editorPlaylists valueForKey:@"id"];
+        if (attempt==7) reordersPassed&=[result[@"code"] isEqual:@503] && [before isEqual:after] &&
+            [fixtureStore.nativePlaylists.firstObject[@"id"] isEqual:lastID];
+        else reordersPassed&=[result[@"data"] isEqual:@YES] && [fixtureStore.nativePlaylists.firstObject[@"id"] isEqual:firstID] &&
+            (!attempt || [after isEqual:@[firstID,@77,lastID]]);
+    }
+    atomic_store(&listMode,0);
     Check(reordersPassed&&atomic_load(&remoteReorders)==8&&atomic_load(&invalidRemoteReorders)==0,@"mixed_playlist_reorder_keeps_local_order_and_remote_ids_separate");
     NSDictionary *deletedList=Fetch(@"playlist_delete",@{@"id":copyID.stringValue});Check([deletedList[@"data"] isEqual:@YES]&&fixtureStore.nativePlaylists.count==1&&[Tracks(copyID) isKindOfClass:NSArray.class]==NO,@"original_playlist_delete_route_removes_only_selected_local_playlist");
     unsigned transportBefore=atomic_load(&httpRequests);NSDictionary *unknown=Fetch(@"playlist_get_tracks",@{@"playlist_id":@"-1999999"});Check([unknown[@"code"] integerValue]!=200&&atomic_load(&httpRequests)==transportBefore,@"stale_local_identity_fails_locally_instead_of_reaching_cloud");
