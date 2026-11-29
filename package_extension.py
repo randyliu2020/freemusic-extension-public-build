@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import stat
 import struct
 import sys
@@ -29,6 +30,11 @@ DYLIB_CURRENT_VERSION = 0x10000
 DYLIB_COMPATIBILITY_VERSION = 0x10000
 DYLIB_ENTRY = APP + "Frameworks/FMExtension.dylib"
 BOOTSTRAP_ENTRY = APP + "LXBootstrap.js"
+SETTINGS_TITLE_MARKER = "\u2063\ufe00\ufe01\ufe00\ufe01"
+SETTINGS_TITLE_RESOURCES = {
+    APP + "zh-Hans.lproj/Localizable.strings": "设置",
+    APP + "en.lproj/Localizable.strings": "Settings",
+}
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
 LC_LOAD_DYLIB = 0xC
@@ -288,7 +294,20 @@ def new_entry(name: str, *, executable: bool = False) -> zipfile.ZipInfo:
     return info
 
 
-def package_ipa(original: Path, dylib: Path, bootstrap: Path, output: Path, *, artwork_1600: bool = False, v3_changes: bool = False, player_left_swipe: bool = False, playback_cache: bool = False, adaptive_playback: bool = False, native_download_format: bool = False, playback_sequence: bool = False, artwork_selection: bool = False, quiet_update: bool = False) -> dict:
+def marked_settings_resource(content: bytes, original_title: str) -> bytes:
+    if not content.startswith(b"bplist00"):
+        raise PackageError("Expected a binary settings localization property list")
+    try:
+        strings = plistlib.loads(content)
+    except (plistlib.InvalidFileException, ValueError) as error:
+        raise PackageError("Invalid settings localization property list") from error
+    if not isinstance(strings, dict) or strings.get("settings.title") != original_title:
+        raise PackageError("Original settings.title localization mismatch")
+    strings["settings.title"] = original_title + SETTINGS_TITLE_MARKER
+    return plistlib.dumps(strings, fmt=plistlib.FMT_BINARY, sort_keys=False)
+
+
+def package_ipa(original: Path, dylib: Path, bootstrap: Path, output: Path, *, artwork_1600: bool = False, v3_changes: bool = False, player_left_swipe: bool = False, playback_cache: bool = False, adaptive_playback: bool = False, native_download_format: bool = False, playback_sequence: bool = False, artwork_selection: bool = False, quiet_update: bool = False, mark_settings_title: bool = False) -> dict:
     if playback_sequence and not (v3_changes and playback_cache and adaptive_playback):
         raise PackageError("Playback selection requires native cache and adaptive playback bridges")
     if artwork_selection and not playback_sequence:
@@ -325,6 +344,8 @@ def package_ipa(original: Path, dylib: Path, bootstrap: Path, output: Path, *, a
     with zipfile.ZipFile(original) as archive:
         entries = safe_zip_entries(archive)
         names = {info.filename for info in entries}
+        if mark_settings_title and not SETTINGS_TITLE_RESOURCES.keys() <= names:
+            raise PackageError("Required settings localization resource is missing")
         if MAIN not in names or DYLIB_ENTRY in names or BOOTSTRAP_ENTRY in names:
             raise PackageError("Original app executable missing or extension resources already exist")
         executable = archive.read(MAIN)
@@ -406,6 +427,8 @@ def package_ipa(original: Path, dylib: Path, bootstrap: Path, output: Path, *, a
                             removed.append(info.filename)
                             continue
                         data = executable if info.filename == MAIN else archive.read(info)
+                        if mark_settings_title and info.filename in SETTINGS_TITLE_RESOURCES:
+                            data = marked_settings_resource(data, SETTINGS_TITLE_RESOURCES[info.filename])
                         expected[info.filename] = artwork_patch.digest(data)
                         result.writestr(copy.copy(info), data)
                     result.writestr(new_entry(DYLIB_ENTRY, executable=True), clean_library)
@@ -436,6 +459,8 @@ def package_ipa(original: Path, dylib: Path, bootstrap: Path, output: Path, *, a
         "native_download_format_enabled": native_download_format,
         "playback_sequence_enabled": playback_sequence,
         "artwork_selection_enabled": artwork_selection, "quiet_update_enabled": quiet_update,
+        "settings_title_marked": mark_settings_title,
+        "settings_title_resources": sorted(SETTINGS_TITLE_RESOURCES) if mark_settings_title else [],
         "quiet_update_changes": [{"offset": hex(c.offset), "length": len(c.after), "reason": c.reason} for c in update_plan],
         "bundle_id_changed": False, "entitlements_added": False, "original_preserved": True,
         "signing_note": "Main app and added dylib have no LC_CODE_SIGNATURE. Existing nested framework signatures are unchanged archive content, not authority to reuse. Fully sign nested code and main app with valid user-provided signing inputs; old app profile was removed.",
@@ -457,9 +482,10 @@ def main() -> int:
     parser.add_argument("--playback-sequence", action="store_true", help="Retire stale selection work and retry missing native next-track preload near the end")
     parser.add_argument("--artwork-selection", action="store_true", help="Prevent late artwork completion from replacing a newly selected coverless track")
     parser.add_argument("--quiet-update", action="store_true", help="Suppress the automatic optional update sheet in build 4381")
+    parser.add_argument("--mark-settings-title", action="store_true", help="Identify the original Settings page immediately in both shipped languages")
     args = parser.parse_args()
     try:
-        report = package_ipa(args.original, args.dylib, args.bootstrap, args.output, artwork_1600=args.artwork_1600, v3_changes=args.v3_changes, player_left_swipe=args.player_left_swipe, playback_cache=args.playback_cache, adaptive_playback=args.adaptive_playback, native_download_format=args.native_download_format, playback_sequence=args.playback_sequence, artwork_selection=args.artwork_selection, quiet_update=args.quiet_update)
+        report = package_ipa(args.original, args.dylib, args.bootstrap, args.output, artwork_1600=args.artwork_1600, v3_changes=args.v3_changes, player_left_swipe=args.player_left_swipe, playback_cache=args.playback_cache, adaptive_playback=args.adaptive_playback, native_download_format=args.native_download_format, playback_sequence=args.playback_sequence, artwork_selection=args.artwork_selection, quiet_update=args.quiet_update, mark_settings_title=args.mark_settings_title)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     except (OSError, PackageError, artwork_patch.PatchError, zipfile.BadZipFile, struct.error, UnicodeError) as error:

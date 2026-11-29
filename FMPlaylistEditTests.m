@@ -79,7 +79,28 @@ int main(int argc,const char *argv[]){@autoreleasepool{
     Check(![reload saveNativeListOrder:nativeIDs replacing:manualOrder error:&err],@"late cloud reorder completion cannot overwrite a newer order");
     FMLXMCLocalStore *final=[[FMLXMCLocalStore alloc] initWithDirectory:root];
     Check([[[final mergePlaylistList:response][@"data"] valueForKey:@"id"] isEqual:@[@18,@(-1000000),@17]],@"native interleaved ordering survives relaunch");
+    NSMutableArray *large=[cloud mutableCopy];
+    for (NSInteger i=0;i<512;i++) [large addObject:Cloud(@(1000+i),@7,@"Authored list")];
+    [final mergePlaylistList:Reply(large)];
+    NSArray *largeSummary=final.editorPlaylists;
+    BOOL reused=largeSummary.count==515;
+    for (NSUInteger i=0;i<300;i++) reused &= final.editorPlaylists==largeSummary;
+    Check(reused,@"repeated reads reuse one immutable large-library summary");
+    NSArray *keys=[largeSummary valueForKey:@"key"], *numbers=[largeSummary valueForKey:@"id"];
+    NSMutableArray *identifiers=[NSMutableArray array];
+    for (NSNumber *number in numbers) [identifiers addObject:number.stringValue];
+    Check([final saveEditorListOrder:keys replacing:keys error:&err],@"save manual order after library growth");
+    NSUInteger before=[final.diagnostics[@"commits"] unsignedIntegerValue];
+    BOOL saved=YES;
+    for (NSUInteger i=0;i<5;i++) {
+        saved &= [final saveEditorListOrder:keys replacing:keys error:&err];
+        saved &= [final saveNativeListOrder:identifiers replacing:keys error:&err];
+    }
+    NSUInteger writes=[final.diagnostics[@"commits"] unsignedIntegerValue]-before;
+    Check(saved && writes==0,@"ten unchanged reorder callbacks write the complete library zero times");
+    [final mergePlaylistList:Reply(@[Cloud(@17,@8,@"Different account")])];
+    Check(final.editorPlaylists!=largeSummary && final.editorPlaylists.count==2,@"account changes discard the large-library snapshot");
     [NSFileManager.defaultManager removeItemAtURL:root error:nil];
-    if(argc>1){NSData *report=[NSJSONSerialization dataWithJSONObject:@{@"passed":@YES,@"assertion_count":@(checks),@"original_app_used":@NO} options:0 error:nil];Check([report writeToFile:@(argv[1]) atomically:YES],@"write results");}
+    if(argc>1){NSData *report=[NSJSONSerialization dataWithJSONObject:@{@"passed":@YES,@"assertion_count":@(checks),@"original_app_used":@NO,@"large_library_playlists":@(largeSummary.count),@"unchanged_reorder_writes":@(writes)} options:0 error:nil];Check([report writeToFile:@(argv[1]) atomically:YES],@"write results");}
     printf("PASS playlist editor (%u checks)\n",checks);
 }return 0;}

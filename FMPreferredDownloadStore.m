@@ -83,6 +83,11 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     return [file readIntoBuffer:buffer frameCount:frames error:nil] && buffer.frameLength == frames;
 }
 
+static const void *FMDownloadWorkerKey = &FMDownloadWorkerKey;
+@interface FMPreferredDownloadStore ()
+@property(atomic,strong) NSDictionary *registrySnapshot;
+@end
+
 @implementation FMPreferredDownloadStore {
     NSURL *_index, *_legacy, *_downloads, *_assets, *_legacyAudio, *_hints;
     NSURL *_lastIndex;
@@ -90,7 +95,10 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     NSDictionary *_byID, *_byAlias;
     NSCache *_matches, *_audioChecks, *_directoryNames;
     NSMutableDictionary<NSURL *,NSArray *> *_rejected;
-    NSUInteger _playbackSelection;
+    NSObject *_selectionLock;
+    dispatch_queue_t _fileQueue;
+    NSCache *_lastDeliveredStamps;
+    NSUInteger _playbackSelection, _rejectionSelection;
 }
 
 + (instancetype)sharedStore {
@@ -117,6 +125,10 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
         _audioChecks = [NSCache new]; _audioChecks.countLimit = 512;
         _directoryNames = [NSCache new]; _directoryNames.countLimit = 8;
         _rejected = [NSMutableDictionary dictionary];
+        _selectionLock = NSObject.new;
+        _lastDeliveredStamps = NSCache.new; _lastDeliveredStamps.countLimit = 512;
+        _fileQueue = dispatch_queue_create("FreeMusic.downloaded-recordings", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(_fileQueue,FMDownloadWorkerKey,(__bridge void *)self,NULL);
     }
     return self;
 }
@@ -156,6 +168,7 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     _registeredRows = allRows.copy;
     _byID = rows.copy;
     _byAlias = aliases.copy;
+    self.registrySnapshot = @{@"index":index, @"version":version, @"ids":_byID, @"aliases":_byAlias, @"any":@(_registeredRows.count != 0)};
 }
 
 // A case-insensitive volume can open an opaque QQ MID using a different
@@ -247,12 +260,12 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     for (NSURL *option in options) {
         if ([_rejected[option] isEqual:version]) continue;
         NSArray *key = @[@"playable",file,version,duration ?: NSNull.null,option];
-        if ([_audioChecks objectForKey:key]) return option;
+        if ([_audioChecks objectForKey:key]) { [_lastDeliveredStamps setObject:version forKey:option]; return option; }
         BOOL playable = NO;
         @try { playable = (!mismatch && FMReadAudioEnds(option,duration)) || FMReadPlayerAsset(option,duration); }
         @catch (__unused NSException *exception) { playable = NO; }
         if (!FMDARegular(file,&stamp) || ![version isEqual:FMFileStamp(stamp)]) return nil;
-        if (playable) { [_audioChecks setObject:@YES forKey:key]; return option; }
+        if (playable) { [_audioChecks setObject:@YES forKey:key]; [_lastDeliveredStamps setObject:version forKey:option]; return option; }
     }
     return nil;
 }
@@ -311,32 +324,86 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
     return nil;
 }
 
+- (BOOL)hasRegisteredCandidateForTrack:(NSDictionary *)request {
+    NSString *platform = FMDASource(request[@"server"]);
+    NSString *identifier = FMDownloadLookupID(platform,request[@"id"]);
+    if (!platform || !identifier) return NO;
+    struct stat st;
+    NSURL *index = _index;
+    if (lstat(index.fileSystemRepresentation,&st) < 0 && errno == ENOENT) index = _legacy;
+    if (!FMDARegular(index,&st) || st.st_size < 3) return NO;
+    NSDictionary *snapshot = self.registrySnapshot;
+    if (![snapshot[@"index"] isEqual:index] || ![snapshot[@"version"] isEqual:FMFileStamp(st)]) return YES;
+    NSArray *key = @[platform,identifier];
+    if (snapshot[@"ids"][key] || [snapshot[@"aliases"][key] count] == 1) return YES;
+    // An exact cross-platform match is confirmed by the worker before playback.
+    return [snapshot[@"any"] boolValue] && (request[@"isrc"] || (request[@"title"] && request[@"singer"] && request[@"album"] && request[@"duration"]));
+}
+
+- (void)prepareRejections {
+    NSUInteger selection = self.playbackSelection;
+    if (selection != _rejectionSelection) {
+        [_rejected removeAllObjects];
+        _rejectionSelection = selection;
+    }
+}
+
+- (void)lookupTrack:(NSDictionary *)request forSelection:(NSUInteger)selection completion:(void (^)(NSURL *))completion {
+    NSDictionary *track = request.copy;
+    dispatch_async(_fileQueue,^{
+        NSURL *url = self.playbackSelection == selection ? [self lookupTrack:track] : nil;
+        dispatch_async(dispatch_get_main_queue(),^{ completion(self.playbackSelection == selection ? url : nil); });
+    });
+}
+
+- (void)lookupReplacementForNativeFile:(NSURL *)file forSelection:(NSUInteger)selection completion:(void (^)(NSDictionary *,NSURL *))completion {
+    dispatch_async(_fileQueue,^{
+        NSDictionary *track;
+        NSURL *url;
+        if (self.playbackSelection == selection) {
+            track = [self registeredTrackForNativeFile:file];
+            if (track && self.playbackSelection == selection) {
+                [self rejectURL:file forSelection:selection];
+                url = [self lookupTrack:track];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (self.playbackSelection == selection) completion(track,url);
+            else completion(nil,nil);
+        });
+    });
+}
+
 - (NSURL *)lookupTrack:(NSDictionary *)request {
+    if (dispatch_get_specific(FMDownloadWorkerKey) != (__bridge void *)self) {
+        __block NSURL *url;
+        dispatch_sync(_fileQueue,^{ url = [self lookupTrack:request]; });
+        return url;
+    }
+    [self prepareRejections];
     NSString *server = FMDASource(request[@"server"]), *identifier = FMDownloadLookupID(server, request[@"id"]);
     if (!server || !identifier) return nil;
-    @synchronized (self) {
-        [self refreshIndex];
-        NSArray *lookup = @[server,identifier];
-        NSArray *directRows = _byID[lookup];
-        if (!directRows.count && [_byAlias[lookup] count] == 1) directRows = _byAlias[lookup];
-        for (NSDictionary *direct in directRows) {
-            NSURL *file = [self fileForRow:direct request:request];
-            if (file) return file;
-        }
-        if (!_registeredRows.count) return nil;
-        NSMutableDictionary *key = [NSMutableDictionary dictionaryWithObjectsAndKeys:server, @"server", identifier, @"id", nil];
-        for (NSString *field in @[@"title", @"singer", @"album", @"duration", @"isrc"]) {
-            id value = request[field];
-            if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class]) key[field] = value;
-        }
-        if (!key[@"title"] && !key[@"isrc"]) return nil;
-        id cross = [_matches objectForKey:key];
-        if (!cross) {
-            cross = FMConfirmedLocalRecording(request, _registeredRows) ?: NSNull.null;
-            [_matches setObject:cross forKey:key.copy];
-        }
-        return [cross isKindOfClass:NSDictionary.class] ? [self fileForRow:cross request:request] : nil;
+    [self refreshIndex];
+    NSArray *lookup = @[server,identifier];
+    NSArray *directRows = _byID[lookup];
+    if (!directRows.count && [_byAlias[lookup] count] == 1) directRows = _byAlias[lookup];
+    for (NSDictionary *direct in directRows) {
+        NSURL *file = [self fileForRow:direct request:request];
+        if (file) return file;
     }
+    if (!_registeredRows.count) return nil;
+    NSMutableDictionary *key = [NSMutableDictionary dictionaryWithObjectsAndKeys:server, @"server", identifier, @"id", nil];
+    for (NSString *field in @[@"title", @"singer", @"album", @"duration", @"isrc"]) {
+        id value = request[field];
+        if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class]) key[field] = value;
+    }
+    if (!key[@"title"] && !key[@"isrc"]) return nil;
+    id cross = [_matches objectForKey:key];
+    if (!cross) {
+        cross = FMConfirmedLocalRecording(request, _registeredRows) ?: NSNull.null;
+        [_matches setObject:cross forKey:key.copy];
+    }
+    return [cross isKindOfClass:NSDictionary.class] ? [self fileForRow:cross request:request] : nil;
 }
 
 - (NSURL *)lookupServer:(NSString *)server trackID:(NSString *)trackID {
@@ -345,6 +412,11 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
 
 - (NSDictionary *)registeredTrackForNativeFile:(NSURL *)file {
     if (!file.isFileURL) return nil;
+    if (dispatch_get_specific(FMDownloadWorkerKey) != (__bridge void *)self) {
+        __block NSDictionary *track;
+        dispatch_sync(_fileQueue,^{ track = [self registeredTrackForNativeFile:file]; });
+        return track;
+    }
     file = [self sourceForHint:file] ?: file;
     NSString *name = file.lastPathComponent;
     NSString *ext = name.pathExtension.lowercaseString;
@@ -358,63 +430,63 @@ static BOOL FMReadAudioEnds(NSURL *URL, id declaredSeconds) {
         if (FMFormerContainerDirectory(path,directory)) { dir = current; relocated = YES; break; }
     }
     if (!dir) return nil;
-    @synchronized (self) {
-        if (!relocated) {
-            NSURL *owned = [dir URLByAppendingPathComponent:name];
-            struct stat stamp;
-            if (lstat(owned.fileSystemRepresentation,&stamp) == 0) {
-                if (!S_ISREG(stamp.st_mode) || ![[self directoryEntries:dir][@"names"] containsObject:name]) return nil;
-            } else if (errno != ENOENT) return nil;
-            // The host may remember a previous suffix after a format-correct
-            // replacement. The registry and current validated media own recovery.
-        }
-        [self refreshIndex];
-        NSString *base = name.stringByDeletingPathExtension;
-        NSArray *bases = @[base];
-        if ([dir isEqual:_assets] && [name hasSuffix:@"_playback.caf"])
-            bases = @[base,[base substringToIndex:base.length-@"_playback".length]];
-        NSMutableSet *found = [NSMutableSet set];
-        for (NSString *value in bases) {
-            NSRange split = [value rangeOfString:@"_"];
-            if (!split.length) continue;
-            NSString *platform = FMDASource([value substringToIndex:split.location]);
-            NSString *identifier = FMDownloadLookupID(platform,[value substringFromIndex:NSMaxRange(split)]);
-            if (!platform || !identifier) continue;
-            NSArray *key = @[platform,identifier];
-            NSArray *rows = _byID[key] ?: _byAlias[key];
-            if (rows.count == 1) [found addObject:rows.firstObject];
-            else if (rows.count > 1) return nil;
-        }
-        return found.count == 1 ? found.anyObject : nil;
+    if (!relocated) {
+        NSURL *owned = [dir URLByAppendingPathComponent:name];
+        struct stat stamp;
+        if (lstat(owned.fileSystemRepresentation,&stamp) == 0) {
+            if (!S_ISREG(stamp.st_mode) || ![[self directoryEntries:dir][@"names"] containsObject:name]) return nil;
+        } else if (errno != ENOENT) return nil;
+        // The host may remember a previous suffix after a format-correct
+        // replacement. The registry and current validated media own recovery.
     }
+    [self refreshIndex];
+    NSString *base = name.stringByDeletingPathExtension;
+    NSArray *bases = @[base];
+    if ([dir isEqual:_assets] && [name hasSuffix:@"_playback.caf"])
+        bases = @[base,[base substringToIndex:base.length-@"_playback".length]];
+    NSMutableSet *found = [NSMutableSet set];
+    for (NSString *value in bases) {
+        NSRange split = [value rangeOfString:@"_"];
+        if (!split.length) continue;
+        NSString *platform = FMDASource([value substringToIndex:split.location]);
+        NSString *identifier = FMDownloadLookupID(platform,[value substringFromIndex:NSMaxRange(split)]);
+        if (!platform || !identifier) continue;
+        NSArray *key = @[platform,identifier];
+        NSArray *rows = _byID[key] ?: _byAlias[key];
+        if (rows.count == 1) [found addObject:rows.firstObject];
+        else if (rows.count > 1) return nil;
+    }
+    return found.count == 1 ? found.anyObject : nil;
 }
 
 - (NSUInteger)beginPlaybackSelection {
-    @synchronized (self) {
-        [_rejected removeAllObjects];
-        return ++_playbackSelection;
-    }
+    @synchronized (_selectionLock) { return ++_playbackSelection; }
 }
 
 - (NSUInteger)playbackSelection {
-    @synchronized (self) { return _playbackSelection; }
+    @synchronized (_selectionLock) { return _playbackSelection; }
 }
 
 - (void)rejectURL:(NSURL *)URL forSelection:(NSUInteger)selection {
     if (!URL.isFileURL) return;
-    @synchronized (self) {
-        if (selection != _playbackSelection) return;
-        struct stat stamp;
+    // Capture the revision that was delivered before a redownload can replace
+    // the file at this path. Resolving aliases and checking disk stay off main.
+    NSArray *delivered = [_lastDeliveredStamps objectForKey:URL];
+    dispatch_block_t reject = ^{
+        if (selection != self.playbackSelection) return;
+        [self prepareRejections];
         NSURL *source = [self sourceForHint:URL] ?: URL;
-        for (NSURL *root in @[_downloads,_assets,_legacyAudio]) {
+        for (NSURL *root in @[self->_downloads,self->_assets,self->_legacyAudio]) {
             if (![FMDirectoryPath(root) isEqual:FMDirectoryPath(source.URLByDeletingLastPathComponent)]) continue;
             NSURL *owned = [root URLByAppendingPathComponent:source.lastPathComponent];
-            if (FMDARegular(owned,&stamp)) {
-                NSURL *key = [source isEqual:URL] ? owned : URL;
-                _rejected[key] = FMFileStamp(stamp);
-            }
+            NSURL *key = [source isEqual:URL] ? owned : URL;
+            struct stat stamp;
+            if (delivered) self->_rejected[key] = delivered;
+            else if (FMDARegular(owned,&stamp)) self->_rejected[key] = FMFileStamp(stamp);
             break;
         }
-    }
+    };
+    if (dispatch_get_specific(FMDownloadWorkerKey) == (__bridge void *)self) reject();
+    else dispatch_async(_fileQueue,reject);
 }
 @end

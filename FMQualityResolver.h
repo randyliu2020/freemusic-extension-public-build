@@ -53,7 +53,8 @@ typedef void (^FMQualityResolutionCompletion)(NSURL * _Nullable URL,
           discardFailed:(FMQualityCacheMutation)discardFailed;
 @property(nonatomic,readonly) FMQualityCandidateOrigin lastCandidateOrigin;
 /// Actual local recording owned by the user. Download resolvers leave these unset.
-@property(nonatomic,copy,nullable) NSURL * _Nullable (^preferredDownload)(void);
+/// The lookup completes once without blocking the main queue. A retired result is ignored.
+@property(nonatomic,copy,nullable) void (^preferredDownloadAsync)(void (^done)(NSURL * _Nullable URL));
 @property(nonatomic,copy,nullable) void (^rejectPreferredDownload)(NSURL *URL);
 /// Invoked on main before handing a current remote playback candidate to the host.
 @property(nonatomic,copy,nullable) FMQualityCacheMutation willUseRemoteURL;

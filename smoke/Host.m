@@ -1128,21 +1128,108 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
             return @{@"original_gear_callback_count":@1,@"original_settings_button_callback_count":@1,@"original_row_callback_count":@1};
         }];
         [self test:@"settings_entry_opens_existing_panel_and_aggregate_switch" body:^NSDictionary *{
-            __block BOOL opened=NO;Main(^{UIBarButtonItem *entry=FindSettingsEntry(settings);if([entry.customView isKindOfClass:UIButton.class])opened=TapVisibleButton((UIButton*)entry.customView);else if(entry.target && entry.action)opened=[UIApplication.sharedApplication sendAction:entry.action to:entry.target from:entry forEvent:nil];});
-            Check(opened,@"Settings extension action is callable through its native control");
-            Check(Until(^BOOL{UIViewController *top=FrontController(self.window.rootViewController);if([top isKindOfClass:NSClassFromString(@"FMXPanel")]){panel=(UITableViewController*)top;return YES;}return NO;},5),@"Existing source panel opens from the original settings page");
+            FMXManager *manager=[(id)NSClassFromString(@"FMXManager") shared];
+            __block dispatch_queue_t sourceIO;
+            Main(^{sourceIO=[manager valueForKey:@"sourceIO"];});
+            Check(sourceIO && Until(^BOOL{return ![[manager valueForKey:@"readingCatalogue"] boolValue];},5),
+                  @"Real source-file queue is idle before cold panel entry");
+            Method reader=class_getInstanceMethod(manager.class,NSSelectorFromString(@"readSourceFiles"));
+            Check(reader!=NULL,@"Observe real source directory enumerations");
+            NSDictionary *(*qishuiStatus)(void)=dlsym(self.extensionHandle,"FMXQishuiSearchStatus");
+            Method factory=class_getClassMethod(NSClassFromString(@"FMQishuiSearchClient"),@selector(nativeClient));
+            Check(factory && qishuiStatus,@"Production Qishui status reader and client factory are loaded");
+            IMP originalFactory=method_getImplementation(factory);
+            IMP original=method_getImplementation(reader);
+            __block NSUInteger reads=0, mainReads=0, clientStarts=0, statusReads=0;
+            NSObject *counts=NSObject.new;
+            IMP counted=imp_implementationWithBlock(^NSArray *(id owner){
+                @synchronized(counts){reads++; if(NSThread.isMainThread) mainReads++;}
+                return ((id(*)(id,SEL))original)(owner,NSSelectorFromString(@"readSourceFiles"));
+            });
+            IMP countedFactory=imp_implementationWithBlock(^id(id owner){
+                @synchronized(counts){clientStarts++;}
+                return ((id(*)(id,SEL))originalFactory)(owner,@selector(nativeClient));
+            });
+            void (^readIdleStatus)(void)=^{
+                for(NSUInteger i=0;i<50;i++){
+                    Check([qishuiStatus()[@"state"] isEqual:@"idle"],@"Cold Qishui status is available independently of search");
+                    statusReads++;
+                }
+            };
+            dispatch_semaphore_t entered=dispatch_semaphore_create(0), release=dispatch_semaphore_create(0);
+            __block BOOL expired=NO;
+            __block NSTimeInterval firstInteractionMS=0;
+            __block NSUInteger beforeRevision=0, afterRevision=0;
+            method_setImplementation(reader,counted); method_setImplementation(factory,countedFactory);
+            @try {
+                Main(readIdleStatus);
+                dispatch_async(sourceIO,^{
+                    dispatch_semaphore_signal(entered);
+                    expired=dispatch_semaphore_wait(release,dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC))!=0;
+                });
+                Check(dispatch_semaphore_wait(entered,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))==0,
+                      @"Actual source-file queue is held while the first panel opens");
+                NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
+                __block BOOL opened=NO;
+                Main(^{UIBarButtonItem *entry=FindSettingsEntry(settings);
+                    if([entry.customView isKindOfClass:UIButton.class]) opened=TapVisibleButton((UIButton *)entry.customView);
+                    else if(entry.target && entry.action) opened=[UIApplication.sharedApplication sendAction:entry.action to:entry.target from:entry forEvent:nil];
+                });
+                Check(opened,@"Settings extension action is callable through its native control");
+                Check(Until(^BOOL{
+                    UIViewController *top=FrontController(self.window.rootViewController);
+                    if (![top isKindOfClass:NSClassFromString(@"FMXPanel")] || !top.viewIfLoaded.window || top.navigationController.transitionCoordinator) return NO;
+                    panel=(UITableViewController *)top;
+                    NSIndexPath *path=FindRow(panel,@"聚合搜索");
+                    if(!path)return NO;
+                    [panel.tableView scrollToRowAtIndexPath:path atScrollPosition:UITableViewScrollPositionTop animated:NO];
+                    [panel.tableView layoutIfNeeded];
+                    UISwitch *toggle=(UISwitch *)[panel.tableView cellForRowAtIndexPath:path].accessoryView;
+                    if(![toggle isKindOfClass:UISwitch.class] || !toggle.enabled || !toggle.window)return NO;
+                    BOOL value=!toggle.on;
+                    toggle.on=value;[toggle sendActionsForControlEvents:UIControlEventValueChanged];
+                    Check([NSUserDefaults.standardUserDefaults boolForKey:@"FMX.aggregateSearch"]==value,@"Visible aggregate control changes the real preference during source I/O");
+                    toggle.on=YES;[toggle sendActionsForControlEvents:UIControlEventValueChanged];
+                    return [NSUserDefaults.standardUserDefaults boolForKey:@"FMX.aggregateSearch"];
+                },3),@"First panel and usable switch appear while the source-file queue is held");
+                firstInteractionMS=(NSProcessInfo.processInfo.systemUptime-start)*1000;
+                Check(firstInteractionMS<1200,@"Opening and using the switch fits a 1.2 second simulator budget including UIKit presentation");
+                Main(^{
+                    beforeRevision=[[manager valueForKey:@"catalogueRevision"] unsignedIntegerValue];
+                    Check([[manager valueForKey:@"readingCatalogue"] boolValue],@"The first real catalogue read is queued behind the controlled I/O gate");
+                    for(NSUInteger i=0;i<100;i++)
+                        [NSNotificationCenter.defaultCenter postNotificationName:@"FMX.playbackItemChanged" object:nil];
+                });
+                Main(^{afterRevision=[[manager valueForKey:@"catalogueRevision"] unsignedIntegerValue];readIdleStatus();});
+                Check(beforeRevision==afterRevision,@"100 genuine playback-status notifications enqueue no additional source directory scans");
+                @synchronized(counts){Check(reads==0 && mainReads==0,@"UI remains interactive before the first real source directory read");}
+            } @finally {
+                dispatch_semaphore_signal(release);
+                // Drain only the test's worker thread, and restore the instrumented
+                // implementation after all catalogue callbacks have completed.
+                dispatch_sync(sourceIO,^{});
+                Until(^BOOL{return ![[manager valueForKey:@"readingCatalogue"] boolValue];},4);
+                dispatch_sync(sourceIO,^{});
+                Main(^{method_setImplementation(reader,original);method_setImplementation(factory,originalFactory);});
+                imp_removeBlock(counted); imp_removeBlock(countedFactory);
+            }
+            Check(statusReads==100 && clientStarts==0,@"100 cold Qishui status reads before and after panel entry do not initialize the native client");
+            Check(!expired && reads==1 && !mainReads,@"Exactly one real directory scan finished off the UI thread");
             Main(^{
-                NSIndexPath *artwork = FindRow(panel, @"网易云下载封面");
-                Check(artwork != nil, @"Source status shows NetEase download artwork");
-                UITableViewCell *row = [panel tableView:panel.tableView cellForRowAtIndexPath:artwork];
-                Check([row.accessibilityIdentifier isEqual:@"FMX.neteaseDownloadedArtwork"] && row.detailTextLabel.text.length > 0,
+                NSIndexPath *artwork=FindRow(panel,@"网易云下载封面");
+                Check(artwork!=nil,@"Source status shows NetEase download artwork");
+                UITableViewCell *row=[panel tableView:panel.tableView cellForRowAtIndexPath:artwork];
+                Check([row.accessibilityIdentifier isEqual:@"FMX.neteaseDownloadedArtwork"] && row.detailTextLabel.text.length>0,
                       @"Download artwork status is present even before any downloads are registered");
             });
             __block UIViewController *surface;Main(^{surface=panel.navigationController;});
             [self waitForPresentation:surface expanded:YES];
-            __block BOOL changed=NO;
-            Main(^{ NSIndexPath *path=FindRow(panel,@"聚合搜索"); if(!path)return; [panel.tableView scrollToRowAtIndexPath:path atScrollPosition:UITableViewScrollPositionTop animated:NO];[panel.tableView layoutIfNeeded];UITableViewCell *cell=[panel.tableView cellForRowAtIndexPath:path];UISwitch *toggle=[cell.accessoryView isKindOfClass:UISwitch.class]?(UISwitch*)cell.accessoryView:nil;if(toggle){toggle.on=YES;[toggle sendActionsForControlEvents:UIControlEventValueChanged];changed=[NSUserDefaults.standardUserDefaults boolForKey:@"FMX.aggregateSearch"];}});
-            Check(changed,@"Aggregate switch writes the production preference");[self screenshot:@"source-panel.png"];return @{@"native_actions_exercised":@YES,@"capture_after_presentation_completed":@YES,@"test_host_expanded_sheet":@YES,@"entry_route":@"home original gear > original settings > extension"};
+            [self screenshot:@"source-panel.png"];
+            return @{@"native_actions_exercised":@YES,@"capture_after_presentation_completed":@YES,@"test_host_expanded_sheet":@YES,
+                     @"entry_route":@"home original gear > original settings > extension",@"first_switch_ms":@(firstInteractionMS),
+                     @"source_queue_gate_expired":@(expired),@"directory_reads":@(reads),@"main_thread_directory_reads":@(mainReads),
+                     @"qishui_status_reads":@(statusReads),@"qishui_native_client_starts":@(clientStarts),
+                     @"status_notifications":@100,@"extra_catalogue_requests":@(afterRevision-beforeRevision)};
         }];
         [self test:@"native_document_picker_presents" body:^NSDictionary *{
             Check(panel!=nil,@"Source panel available");
@@ -1184,6 +1271,9 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
             __block NSArray<UIBarButtonItemGroup *> *originalGroups;__block BOOL originalGroupsPreserved=NO,capturedBeforeEntry=NO;
             __block NSDictionary *toolbarBefore,*toolbarAfterEntry,*toolbarAfterPop;
             __block NSDictionary *settingsDiagnosticsBefore,*settingsDiagnosticsAfter;
+            __block NSTimeInterval entryStart = 0;
+            NSTimeInterval entryElapsed = 0, warmElapsed = 0;
+            __block BOOL markedWithoutOCR = NO, cleanTitle = NO, cleanEnglish = NO, clearOnReuse = NO;
             Main(^{
                 oldRoot=self.window.rootViewController;
                 settingsDiagnosticsBefore=SettingsEntryDiagnostics(self.extensionHandle);
@@ -1193,7 +1283,9 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
                 if(!self.swiftUIFixtureHandle){loadError=@(dlerror() ?: "SwiftUI fixture load failed");return;}
                 void *(*factory)(void)=(void*(*)(void))dlsym(self.swiftUIFixtureHandle,"SmokeMakeSwiftUISettingsFixture");
                 if(!factory){loadError=@"SwiftUI fixture factory export missing";return;}
-                hosting=(__bridge_transfer UIViewController*)factory();self.window.rootViewController=hosting;[self.window makeKeyAndVisible];
+                hosting=(__bridge_transfer UIViewController*)factory();
+                entryStart=NSProcessInfo.processInfo.systemUptime;
+                self.window.rootViewController=hosting;[self.window makeKeyAndVisible];
             });
             @try {
                 Check(hosting!=nil,loadError ?: @"SwiftUI hosting controller unavailable");
@@ -1202,13 +1294,18 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
                     if(candidate && !originalToolbar && OriginalToolbarItems(candidate).count>0){originalToolbar=OriginalToolbarItems(candidate);originalGroups=OriginalToolbarGroups(candidate);toolbarBefore=NavigationItemDiagnostic(candidate.navigationItem);capturedBeforeEntry=FindSettingsEntry(candidate)==nil;}
                     owner=FindVisibleController(hosting,^BOOL(UIViewController *value){return FindSettingsEntry(value)!=nil;},0);
                     return owner!=nil && owner.transitionCoordinator==nil && [NSUserDefaults.standardUserDefaults integerForKey:@"smoke.swiftui.settings-appearance-count"]>0;
-                },30);
+                },3);
+                entryElapsed=NSProcessInfo.processInfo.systemUptime-entryStart;
                 [self captureSurfaceDiagnostics:@"swiftui-initial-settings-list"];
                 Check(identified,@"Production settings entry recognizes the real SwiftUI NavigationStack/insetGrouped List/navigationTitle without an external accessibility client");
                 Main(^{ownerClass=NSStringFromClass(owner.class);if(!originalToolbar){originalToolbar=OriginalToolbarItems(owner);originalGroups=OriginalToolbarGroups(owner);toolbarBefore=NavigationItemDiagnostic(owner.navigationItem);}toolbarAfterEntry=NavigationItemDiagnostic(owner.navigationItem);settingsDiagnosticsAfter=SettingsEntryDiagnostics(self.extensionHandle);
+                    cleanTitle=[owner.navigationItem.title isEqualToString:@"设置"];
+                    markedWithoutOCR=[settingsDiagnosticsAfter[@"markerMatches"] unsignedIntegerValue]>[settingsDiagnosticsBefore[@"markerMatches"] unsignedIntegerValue] &&
+                        [settingsDiagnosticsAfter[@"visionAttempts"] unsignedIntegerValue]==[settingsDiagnosticsBefore[@"visionAttempts"] unsignedIntegerValue];
                     NSArray *items=OriginalToolbarItems(owner),*groups=OriginalToolbarGroups(owner);originalToolbarPreserved=originalToolbar.count>0;for(UIBarButtonItem *item in originalToolbar)if(![items containsObject:item])originalToolbarPreserved=NO;originalGroupsPreserved=YES;for(UIBarButtonItemGroup *group in originalGroups)if(![groups containsObject:group])originalGroupsPreserved=NO;
                 });
                 SaveToolbarEvidence(self.output,toolbarBefore,toolbarAfterEntry,nil,capturedBeforeEntry,originalToolbarPreserved,originalGroupsPreserved);
+                Check(markedWithoutOCR && cleanTitle && entryElapsed<3,@"Marked SwiftUI Settings must preserve its plain title and expose the extension in under three seconds with no OCR");
                 Check(originalToolbar.count>0,@"The actual SwiftUI settings toolbar retains its original item beside the extension");
                 Check(originalToolbarPreserved && originalGroupsPreserved,@"Adding the extension must preserve each original modern toolbar group and item object");
                 [self screenshot:@"swiftui-original-settings.png"];
@@ -1232,9 +1329,33 @@ static NSDictionary *SmokeLocalPlaylistRoutes(
                 SaveToolbarEvidence(self.output,toolbarBefore,toolbarAfterEntry,toolbarAfterPop,capturedBeforeEntry,originalToolbarPreserved,originalGroupsPreserved);
                 Check(originalToolbarPreserved && originalGroupsPreserved,@"Original SwiftUI toolbar group and item objects remain after the extension push/preferences/pop cycle");
                 Check(activated && Until(^BOOL{return [NSUserDefaults.standardUserDefaults integerForKey:@"smoke.swiftui.original-action-count"]==1 && [NSUserDefaults.standardUserDefaults integerForKey:@"smoke.swiftui.original-info-count"]==1;},3),@"Mounted original SwiftUI View executes its shared List and toolbar callbacks via the fixture Publisher component test");
+                Main(^{[NSNotificationCenter.defaultCenter postNotificationName:@"smoke.swiftui.settings-path" object:@NO];});
+                Check(Until(^BOOL{
+                    return FindVisibleController(hosting,^BOOL(UIViewController *v){return [v.navigationItem.title isEqual:@"FreeMusic"] && v.navigationController.topViewController==v && !v.transitionCoordinator;},0)!=nil;
+                },3),@"SwiftUI navigation returns to the fixture home");
+                Main(^{entryStart=NSProcessInfo.processInfo.systemUptime;[NSNotificationCenter.defaultCenter postNotificationName:@"smoke.swiftui.settings-path" object:@YES];});
+                Check(Until(^BOOL{
+                    return FindVisibleController(hosting,^BOOL(UIViewController *v){return [v.navigationItem.title isEqual:@"设置"] && v.navigationController.topViewController==v && FindSettingsEntry(v)!=nil && !v.transitionCoordinator;},0)!=nil;
+                },3),@"Warm navigation from the home restores the marked Settings entry");
+                warmElapsed=NSProcessInfo.processInfo.systemUptime-entryStart;
+                Check(warmElapsed<3 && [SettingsEntryDiagnostics(self.extensionHandle)[@"visionAttempts"] unsignedIntegerValue]==[settingsDiagnosticsBefore[@"visionAttempts"] unsignedIntegerValue],@"Reopening SwiftUI Settings must not start OCR");
+                __block UIViewController *english;
+                Main(^{
+                    NSString *path=[NSBundle.mainBundle pathForResource:@"en" ofType:@"lproj"];
+                    NSString *title=[[NSBundle bundleWithPath:path] localizedStringForKey:@"settings.title" value:nil table:nil];
+                    english=[UIViewController new];
+                    english.navigationItem.title=title;
+                    cleanEnglish=[english.navigationItem.title isEqualToString:@"Settings"];
+                    self.window.rootViewController=[[UINavigationController alloc] initWithRootViewController:english];
+                    [self.window makeKeyAndVisible];
+                });
+                Check(cleanEnglish && Until(^BOOL{return FindSettingsEntry(english)!=nil;},3),@"English resource exposes the same entry and a plain visible title");
+                Main(^{english.navigationItem.title=@"Settings";});
+                clearOnReuse=Until(^BOOL{return FindSettingsEntry(english)==nil;},2);
+                Check(clearOnReuse,@"Reusing the same navigation item for an unmarked same-name page revokes its Settings entry");
             }@finally {Main(^{if(hosting.presentedViewController)[hosting dismissViewControllerAnimated:NO completion:nil];self.window.rootViewController=oldRoot;[self.window makeKeyAndVisible];});}
             AssertNoEntryFor(self.window,0.5);
-            return @{@"real_swiftui_navigation_stack":@YES,@"real_swiftui_inset_grouped_list":@YES,@"initial_navigation_state":@"settings",@"swiftui_home_button_click_validated":@NO,@"ui_tap_validated":@NO,@"external_accessibility_client_used":@NO,@"native_platform_app_storage_and_picker":@YES,@"push_survives_aggregate_and_native_preference_updates":@YES,@"settings_owner_runtime_class":ownerClass ?: @"",@"settings_entry_diagnostics_before":settingsDiagnosticsBefore ?: @{},@"settings_entry_diagnostics":settingsDiagnosticsAfter ?: @{},@"vision_matched_this_list":@([settingsDiagnosticsAfter[@"visionMatchedPages"] unsignedIntegerValue]>[settingsDiagnosticsBefore[@"visionMatchedPages"] unsignedIntegerValue]),@"toolbar_baseline_captured_before_entry":@(capturedBeforeEntry),@"toolbar_before":toolbarBefore ?: @{},@"toolbar_after_entry":toolbarAfterEntry ?: @{},@"toolbar_after_pop":toolbarAfterPop ?: @{},@"original_toolbar_objects_preserved":@(originalToolbarPreserved),@"original_toolbar_groups_preserved":@(originalGroupsPreserved),@"original_button_callback_test":@"fixture Publisher invokes callbacks shared with real buttons; component test only",@"original_list_callbacks":@1,@"original_toolbar_callbacks":@1,@"extension_push_pop_returns_same_owner":@YES,@"original_app_code_used":@NO};
+            return @{@"real_swiftui_navigation_stack":@YES,@"marked_entry_without_ocr":@(markedWithoutOCR),@"marked_entry_elapsed_seconds":@(entryElapsed),@"marked_warm_elapsed_seconds":@(warmElapsed),@"marked_title_clean":@(cleanTitle),@"marked_english_title_clean":@(cleanEnglish),@"marker_cleared_on_reuse":@(clearOnReuse),@"real_swiftui_inset_grouped_list":@YES,@"initial_navigation_state":@"settings",@"swiftui_home_button_click_validated":@NO,@"ui_tap_validated":@NO,@"external_accessibility_client_used":@NO,@"native_platform_app_storage_and_picker":@YES,@"push_survives_aggregate_and_native_preference_updates":@YES,@"settings_owner_runtime_class":ownerClass ?: @"",@"settings_entry_diagnostics_before":settingsDiagnosticsBefore ?: @{},@"settings_entry_diagnostics":settingsDiagnosticsAfter ?: @{},@"vision_matched_this_list":@([settingsDiagnosticsAfter[@"visionMatchedPages"] unsignedIntegerValue]>[settingsDiagnosticsBefore[@"visionMatchedPages"] unsignedIntegerValue]),@"toolbar_baseline_captured_before_entry":@(capturedBeforeEntry),@"toolbar_before":toolbarBefore ?: @{},@"toolbar_after_entry":toolbarAfterEntry ?: @{},@"toolbar_after_pop":toolbarAfterPop ?: @{},@"original_toolbar_objects_preserved":@(originalToolbarPreserved),@"original_toolbar_groups_preserved":@(originalGroupsPreserved),@"original_button_callback_test":@"fixture Publisher invokes callbacks shared with real buttons; component test only",@"original_list_callbacks":@1,@"original_toolbar_callbacks":@1,@"extension_push_pop_returns_same_owner":@YES,@"original_app_code_used":@NO};
         }];
         [self test:@"home_aggregate_four_sources_and_native_qishui_opt_out" body:^NSDictionary *{return [self fourSourceSearch];}];
 #include "V3NavigationTests.inc"

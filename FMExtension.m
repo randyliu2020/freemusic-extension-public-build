@@ -25,6 +25,7 @@
 #import "FMSettingsMigration.h"
 
 static NSString *const FMXChanged = @"FMX.changed";
+static NSString *const FMXFilesChanged = @"FMX.sourceFilesChanged";
 static NSString *const FMXSelected = @"FMX.selectedSource";
 static NSString *const FMXActivationPending = @"FMX.sourceActivationPending";
 
@@ -56,6 +57,9 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
 }
 
 @interface FMXManager : NSObject
+@property (nonatomic,strong) dispatch_queue_t sourceIO;
+@property (nonatomic) NSUInteger catalogueRevision;
+@property (nonatomic) BOOL readingCatalogue;
 @property (atomic, strong) LXSourceRuntime *runtime;
 @property (atomic, copy) NSString *status;
 @property (atomic, copy) NSString *playbackStatus;
@@ -75,21 +79,40 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
 @end
 
 @implementation FMXManager
-+ (instancetype)shared { static FMXManager *manager; static dispatch_once_t once; dispatch_once(&once, ^{ manager = [FMXManager new]; manager.status = @"未启用 JS 音源"; }); return manager; }
++ (instancetype)shared { static FMXManager *manager; static dispatch_once_t once; dispatch_once(&once, ^{ manager = [FMXManager new]; manager.sourceIO = dispatch_queue_create("freemusic.sources.files", DISPATCH_QUEUE_SERIAL); manager.status = @"未启用 JS 音源"; }); return manager; }
 - (NSURL *)directory {
     NSURL *base = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *dir = [base URLByAppendingPathComponent:@"FMExtensionSources" isDirectory:YES];
     [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
 }
-- (void)refreshFiles {
+- (NSArray<NSDictionary *> *)readSourceFiles {
     NSArray *list = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:self.directory includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
     NSMutableArray *files = [NSMutableArray array];
     for (NSURL *url in list) if ([url.pathExtension.lowercaseString isEqual:@"js"]) {
         NSString *name = [[NSUserDefaults standardUserDefaults] stringForKey:[@"FMX.name." stringByAppendingString:url.lastPathComponent]] ?: url.lastPathComponent;
         [files addObject:@{@"file":url.lastPathComponent, @"name":name}];
     }
-    self.files = [files sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"name"] localizedStandardCompare:b[@"name"]]; }];
+    return [files sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"name"] localizedStandardCompare:b[@"name"]]; }];
+}
+- (void)refreshFiles {
+    NSUInteger revision = ++self.catalogueRevision;
+    if (self.readingCatalogue) return;
+    self.readingCatalogue = YES;
+    dispatch_async(self.sourceIO, ^{
+        NSArray *files = [self readSourceFiles];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.readingCatalogue = NO;
+            if (revision != self.catalogueRevision) { [self refreshFiles]; return; }
+            if (![files isEqualToArray:self.files]) {
+                self.files = files;
+                [NSNotificationCenter.defaultCenter postNotificationName:FMXFilesChanged object:self];
+            }
+        });
+    });
+}
+- (void)clearReplaySource {
+    dispatch_async(self.sourceIO, ^{ [FMReplayCache.sharedCache selectSourceFile:nil script:nil]; });
 }
 - (void)changed { [[NSNotificationCenter defaultCenter] postNotificationName:FMXChanged object:nil]; }
 - (void)retireRuntime {
@@ -109,21 +132,25 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
 }
 - (void)disable {
     [self retireRuntime];
-    [[FMReplayCache sharedCache] selectSourceFile:nil script:nil];
+    [self clearReplaySource];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:FMXSelected];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:FMXActivationPending];
     [NSUserDefaults.standardUserDefaults synchronize];
     self.status = @"未启用 JS 音源"; [self changed];
 }
 - (void)restoreSavedSource {
-    [self refreshFiles];
     if ([NSUserDefaults.standardUserDefaults boolForKey:FMXActivationPending]) {
         self.status = @"上次音源启用未完成，原选择已保留；请点选音源重试";
         [self changed]; return;
     }
     NSString *selected = [NSUserDefaults.standardUserDefaults stringForKey:FMXSelected];
     if (!selected.length) return;
-    for (NSDictionary *file in self.files) if ([file[@"file"] isEqual:selected]) { [self activate:file]; return; }
+    if ([selected isEqual:selected.lastPathComponent] && [[selected.pathExtension lowercaseString] isEqual:@"js"] &&
+        [NSFileManager.defaultManager fileExistsAtPath:[self.directory URLByAppendingPathComponent:selected].path]) {
+        NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:[@"FMX.name." stringByAppendingString:selected]];
+        [self activate:@{@"file":selected, @"name":name ?: selected}];
+        return;
+    }
     self.status = @"已保存的音源文件暂不可用，原选择已保留；请重新导入"; [self changed];
 }
 - (void)activate:(NSDictionary *)file {
@@ -132,11 +159,12 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
         ![filename.lastPathComponent isEqual:filename] || [filename containsString:@"\\"] ||
         ![filename.pathExtension.lowercaseString isEqual:@"js"]) return;
     NSURL *url = [self.directory URLByAppendingPathComponent:filename];
-    NSNumber *size; [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    NSNumber *size = nil;
+    if (![url getResourceValue:&size forKey:NSURLFileSizeKey error:nil] || !size) {
+        self.status = @"音源文件暂不可用";
+        [self changed]; return;
+    }
     if (size.unsignedLongLongValue > 2*1024*1024) { self.status = @"文件超过 2 MB"; [self changed]; return; }
-    NSString *script = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil];
-    NSString *bootstrap = [NSString stringWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"LXBootstrap" ofType:@"js"] encoding:NSUTF8StringEncoding error:nil];
-    if (!script || !bootstrap) { self.status = @"无法读取音源文件"; [self changed]; return; }
     // Retiring a runtime is not a user decision to forget the saved source.
     // Persist the interruption marker before evaluating user JavaScript. A crash
     // or timeout cannot cause the same script to loop automatically at startup.
@@ -145,11 +173,31 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
         self.status = @"无法保存音源启用状态，原选择已保留"; [self changed]; return;
     }
     [self retireRuntime];
-    self.replayNamespace = [[FMReplayCache sharedCache] selectSourceFile:filename script:script];
     NSUInteger generation = self.generation;
+    self.loadingFile = filename;
+    self.status = @"正在初始化音源…";
+    [self changed];
+    dispatch_async(self.sourceIO, ^{
+        NSString *script = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil];
+        NSString *bootstrapFile = [NSBundle.mainBundle pathForResource:@"LXBootstrap" ofType:@"js"];
+        NSString *bootstrap = [NSString stringWithContentsOfFile:bootstrapFile encoding:NSUTF8StringEncoding error:nil];
+        NSString *namespaceID = script && bootstrap ? [FMReplayCache.sharedCache selectSourceFile:filename script:script] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.generation != generation) return;
+            if (!script || !bootstrap) {
+                self.loadingFile = nil;
+                self.status = @"无法读取音源文件";
+                [self changed]; return;
+            }
+            self.replayNamespace = namespaceID;
+            [self startRuntimeWithScript:script bootstrap:bootstrap file:file generation:generation];
+        });
+    });
+}
+- (void)startRuntimeWithScript:(NSString *)script bootstrap:(NSString *)bootstrap file:(NSDictionary *)file generation:(NSUInteger)generation {
+    NSString *filename = file[@"file"];
     LXSourceRuntime *runtime = [[LXSourceRuntime alloc] initWithBootstrapScript:bootstrap];
     self.runtime = runtime;
-    self.loadingFile = filename;
     __weak FMXManager *weakManager = self;
     __weak LXSourceRuntime *weakRuntime = runtime;
     runtime.updateAlertHandler = ^(NSDictionary *alert) {
@@ -158,7 +206,6 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
         manager.status = [@"音源更新提示：" stringByAppendingString:alert[@"log"] ?: @""];
         [manager changed];
     };
-    self.status = @"正在初始化音源…"; [self changed];
     // Commit selection only after initialization, without erasing the last
     // working selection while this one is being evaluated.
     [runtime loadSource:script name:file[@"name"] timeout:12 completion:^(NSDictionary *manifest, NSError *error) {
@@ -168,7 +215,7 @@ static NSSet<NSString *> *FMXCacheServers(NSDictionary *manifest) {
         if (error || !sources.count) {
             self.runtime = nil; self.selectedFile = nil; [runtime invalidate];
             self.replayNamespace = nil;
-            [[FMReplayCache sharedCache] selectSourceFile:nil script:nil];
+            [self clearReplaySource];
             FMPlaybackCacheSourceTransition(NSSet.set);
             self.status = error ? [@"初始化失败：" stringByAppendingString:error.localizedDescription]
                 : @"此音源没有本版可用平台：请选择支持网易云、QQ、酷狗或汽水的音源。";
@@ -203,6 +250,10 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
 }
 
 @interface FMXPanel : UITableViewController <UIDocumentPickerDelegate>
+@property(nonatomic) BOOL statusQueued;
+@property(nonatomic) NSUInteger pendingSections;
+@property(nonatomic,copy) NSString *shownSelection;
+@property(nonatomic,copy) NSString *shownLoading;
 @end
 @implementation FMXPanel
 - (void)viewDidLoad {
@@ -211,35 +262,70 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
     self.navigationController.navigationBar.tintColor = UIColor.systemPinkColor;
     if (self.navigationController.viewControllers.firstObject == self)
         self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reload) name:FMXChanged object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reload) name:FMPlaybackItemDidChange object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reload) name:FMXQishuiSearchStatusDidChangeNotification object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(coverStatusChanged:)
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourceFilesChanged:) name:FMXFilesChanged object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(scheduleStatusUpdate:) name:FMXChanged object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(scheduleStatusUpdate:) name:FMPlaybackItemDidChange object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(scheduleStatusUpdate:) name:FMXQishuiSearchStatusDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(scheduleStatusUpdate:)
         name:FMDownloadArtworkStatusDidChangeNotification object:nil];
+}
+- (void)sourceFilesChanged:(NSNotification *)note {
     [self reload];
 }
-- (void)coverStatusChanged:(NSNotification *)note {
-    if (!self.viewIfLoaded.window) return;
-    NSIndexPath *path = [NSIndexPath indexPathForRow:1 inSection:3];
-    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:path];
-    if (cell) {
-        NSString *text = FMXCoverStatusText(FMDownloadArtworkStatus());
-        if (![cell.detailTextLabel.text isEqualToString:text])
-            [self.tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reload];
+    [FMXManager.shared refreshFiles];
+}
+- (void)scheduleStatusUpdate:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self scheduleStatusUpdate:note]; });
+        return;
     }
+    if (!self.viewIfLoaded.window) return;
+    // Only sections whose visible values may have changed are refreshed.
+    if ([note.name isEqual:FMXQishuiSearchStatusDidChangeNotification]) self.pendingSections |= 1u;
+    else if ([note.name isEqual:FMDownloadArtworkStatusDidChangeNotification]) self.pendingSections |= 1u << 4;
+    else {
+        self.pendingSections |= 1u << 3;
+        if ([note.name isEqual:FMPlaybackItemDidChange]) self.pendingSections |= 1u << 2;
+        FMXManager *manager = FMXManager.shared;
+        if (![(self.shownSelection ?: @"") isEqual:(manager.selectedFile ?: @"")] ||
+            ![(self.shownLoading ?: @"") isEqual:(manager.loadingFile ?: @"")]) {
+            self.shownSelection = manager.selectedFile;
+            self.shownLoading = manager.loadingFile;
+            self.pendingSections |= 1u << 1;
+        }
+    }
+    if (self.statusQueued) return;
+    self.statusQueued = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.statusQueued = NO;
+        NSUInteger sections = self.pendingSections;
+        self.pendingSections = 0;
+        if (!self.viewIfLoaded.window) return;
+        NSMutableArray *rows = NSMutableArray.array;
+        for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
+            NSUInteger field = path.section == 3 && path.row == 1 ? 4 : path.section;
+            if (path.section == 4 || (path.section == 0 && path.row != 2)) continue;
+            if (sections & (1u << field)) [rows addObject:path];
+        }
+        if (rows.count) [self.tableView reloadRowsAtIndexPaths:rows withRowAnimation:UITableViewRowAnimationNone];
+    });
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
-- (void)reload { [[FMXManager shared] refreshFiles]; [self.tableView reloadData]; }
+- (void)reload { [self.tableView reloadData]; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 3 : section == 1 ? [FMXManager shared].files.count + 1 : (section == 2 || section == 3) ? 2 : 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { return @[@"搜索", @"JS 音源", @"锁屏", @"音源状态", @"听歌记录"][section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"开启后，首页搜索汇总网易云、QQ、酷狗和汽水。单独搜索某个平台时，请关闭聚合搜索。汽水搜索结果使用原版详情页。";
+    if (section == 1 && !FMXManager.shared.files && FMXManager.shared.readingCatalogue) return @"正在读取已导入的音源…";
     if (section == 1) return @"通用解析入口可运行洛雪音源和汽水 MusicFree 插件。汽水原版直连入口仍由 App 处理。酷狗根据歌曲已知的音质信息选档。仅启用你信任的脚本。";
     if (section == 2) return @"用当前封面在手机上生成轻微缩放的循环动画。系统需要时才生成；低电量或减少动态效果开启时显示静态封面。需要 iOS 26 或更高版本。";
     if (section == 4) return @"按实际听歌记录查看月度、年度偏好，只保存在本机。";
-    return @"扩展 v13。播放时优先读取这首歌的本地下载，其次使用当前音源下已缓存的完整音频。仅有播放地址时仍需联网。";
+    return @"扩展 v14。播放时优先读取这首歌的本地下载，其次使用当前音源下已缓存的完整音频。仅有播放地址时仍需联网。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
@@ -255,7 +341,7 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
     else if (path.section == 1) {
-        if (path.row == 0) { cell.textLabel.text = @"停用 JS，使用原播放方式"; if (![FMXManager shared].runtime) cell.accessoryType = UITableViewCellAccessoryCheckmark; }
+        if (path.row == 0) { cell.textLabel.text = @"停用 JS，使用原播放方式"; if (![FMXManager shared].runtime && ![FMXManager shared].loadingFile) cell.accessoryType = UITableViewCellAccessoryCheckmark; }
         else {
             NSDictionary *file = [FMXManager shared].files[path.row - 1]; cell.textLabel.text = file[@"name"];
             if ([file[@"file"] isEqual:[FMXManager shared].selectedFile] && [FMXManager shared].runtime.manifest) cell.accessoryType = UITableViewCellAccessoryCheckmark;
@@ -298,16 +384,18 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
     if (style != UITableViewCellEditingStyleDelete || path.section != 1 || path.row < 1) return;
     FMXManager *manager = [FMXManager shared];
+    if (path.row > (NSInteger)manager.files.count) return;
     NSDictionary *file = manager.files[path.row - 1]; NSString *name = file[@"file"];
     NSError *error;
     if ([[NSFileManager defaultManager] removeItemAtURL:[manager.directory URLByAppendingPathComponent:name] error:&error]) {
         BOOL retired=[manager.selectedFile isEqual:name] || [manager.loadingFile isEqual:name];
         if (retired) [manager retireRuntime];
         BOOL removedSavedChoice=[[NSUserDefaults.standardUserDefaults stringForKey:FMXSelected] isEqual:name];
-        if (retired || (removedSavedChoice && !manager.runtime)) [[FMReplayCache sharedCache] selectSourceFile:nil script:nil];
+        BOOL idle = !manager.runtime && !manager.loadingFile;
+        if (retired || (removedSavedChoice && idle)) [manager clearReplaySource];
         if (removedSavedChoice) {
             [NSUserDefaults.standardUserDefaults removeObjectForKey:FMXSelected];
-            if (!manager.runtime) [NSUserDefaults.standardUserDefaults removeObjectForKey:FMXActivationPending];
+            if (idle) [NSUserDefaults.standardUserDefaults removeObjectForKey:FMXActivationPending];
             [NSUserDefaults.standardUserDefaults synchronize];
         }
         if (retired) {
@@ -319,7 +407,7 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
             [manager changed];
         }
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:[@"FMX.name." stringByAppendingString:name]];
-        [self reload];
+        [manager refreshFiles];
     } else [self showError:error.localizedDescription];
 }
 - (void)toggleArtwork:(UISwitch *)toggle {
@@ -340,7 +428,8 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
         [self presentViewController:picker animated:YES completion:nil];
     } else if (path.section == 1 && path.row == 0) [[FMXManager shared] disable];
     else if (path.section == 1 && path.row > 0) {
-        NSDictionary *file = [FMXManager shared].files[path.row - 1];
+        if (path.row > (NSInteger)FMXManager.shared.files.count) return;
+        NSDictionary *file = FMXManager.shared.files[path.row - 1];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"启用此音源？" message:@"脚本会在 App 内运行并可发起网络请求。请确认来源可信。" preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
         [alert addAction:[UIAlertAction actionWithTitle:@"启用" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [[FMXManager shared] activate:file]; }]];
@@ -348,25 +437,31 @@ static NSString *FMXCoverStatusText(NSDictionary *state) {
     }
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSString *failure;
-    for (NSURL *url in urls) {
-        BOOL access = [url startAccessingSecurityScopedResource];
-        NSNumber *size; [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-        if (![url.pathExtension.lowercaseString isEqual:@"js"] || !size || size.unsignedLongLongValue > 2*1024*1024) failure = @"仅支持不超过 2 MB 的 .js 文件。";
-        else {
-            NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
-            if (!data || data.length > 2*1024*1024 || ![[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]) failure = @"文件不是有效的 UTF-8 脚本。";
+    FMXManager *manager = FMXManager.shared;
+    NSArray<NSURL *> *selected = urls.copy;
+    dispatch_async(manager.sourceIO, ^{
+        NSString *failure;
+        for (NSURL *url in selected) {
+            BOOL access = [url startAccessingSecurityScopedResource];
+            NSNumber *size; [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+            if (![url.pathExtension.lowercaseString isEqual:@"js"] || !size || size.unsignedLongLongValue > 2*1024*1024) failure = @"仅支持不超过 2 MB 的 .js 文件。";
             else {
-                NSString *name = [[NSUUID UUID].UUIDString stringByAppendingPathExtension:@"js"];
-                NSError *error;
-                if (![data writeToURL:[[FMXManager shared].directory URLByAppendingPathComponent:name] options:NSDataWritingAtomic error:&error]) failure = error.localizedDescription;
-                else [[NSUserDefaults standardUserDefaults] setObject:url.lastPathComponent forKey:[@"FMX.name." stringByAppendingString:name]];
+                NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
+                if (!data || data.length > 2*1024*1024 || ![[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]) failure = @"文件不是有效的 UTF-8 脚本。";
+                else {
+                    NSString *name = [[NSUUID UUID].UUIDString stringByAppendingPathExtension:@"js"];
+                    NSError *error;
+                    if (![data writeToURL:[manager.directory URLByAppendingPathComponent:name] options:NSDataWritingAtomic error:&error]) failure = error.localizedDescription;
+                    else [[NSUserDefaults standardUserDefaults] setObject:url.lastPathComponent forKey:[@"FMX.name." stringByAppendingString:name]];
+                }
             }
+            if (access) [url stopAccessingSecurityScopedResource];
         }
-        if (access) [url stopAccessingSecurityScopedResource];
-    }
-    [self reload];
-    if (failure) dispatch_async(dispatch_get_main_queue(), ^{ [self showError:failure]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [manager refreshFiles];
+            if (failure && self.viewIfLoaded.window) [self showError:failure];
+        });
+    });
 }
 @end
 
@@ -470,30 +565,24 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                 NSArray *resolvable = FMTrackQualities(source, info, advertised);
                 NSArray *qualities = FMXPlaybackQualities(advertised,resolvable,source,parameters[@"id"],FMXManager.shared.replayNamespace);
                 NSDictionary *recording = FMXRecordingRequest(parameters, info);
+                void (^findDownload)(void (^)(NSURL *)) = ^(void (^done)(NSURL *)) {
+                    [downloads lookupTrack:recording forSelection:downloadSelection completion:done];
+                };
                 if (!runtime || !source || !qualities.count) {
-                    NSURL *local = [downloads lookupTrack:recording];
-                    if (local) {
-                        // A discovered file can still fail during actual playback. Bind a
-                        // local-only session so its normal failure callback rejects this
-                        // file revision, then restores the original player's failure path.
-                        session = [[FMQualityResolver alloc] initWithPlatform:parameters[@"server"] ?: @"" supportedQualities:@[] timeout:5
-                            isCurrent:^BOOL{ return [FMXManager shared].runtime == runtime; }
-                            resolve:^dispatch_block_t(NSString *quality, NSTimeInterval timeout, FMQualityAttemptCompletion done) {
-                                done(nil,nil); return nil;
-                            }];
-                        session.preferredDownload = ^NSURL *{ return [downloads lookupTrack:recording]; };
-                        session.rejectPreferredDownload = rejectLocalForSelection;
-                        [session nextWithCompletion:^(NSURL *url, NSString *quality, NSError *error) {
-                            if (cancelled) return;
-                            if (!url || error) { completion(nil,nil); return; }
-                            FMAdaptivePlaybackRegisterURL(url, session, quality,
-                                [NSString stringWithFormat:@"%@:%@", parameters[@"server"], parameters[@"id"]]);
-                            completion(directKugou ? @{@"url":url.absoluteString} : @{@"code":@200, @"data":@{@"url":url.absoluteString, @"quality":@"未知", @"qmc":NSNull.null}}, nil);
+                    session = [[FMQualityResolver alloc] initWithPlatform:parameters[@"server"] ?: @"" supportedQualities:@[] timeout:5
+                        isCurrent:^BOOL{ return [FMXManager shared].runtime == runtime && downloads.playbackSelection == downloadSelection; }
+                        resolve:^dispatch_block_t(NSString *quality, NSTimeInterval timeout, FMQualityAttemptCompletion done) {
+                            done(nil,nil); return nil;
                         }];
-                    } else {
-                        // The download or registry can disappear after the original probe.
-                        completion(nil, nil);
-                    }
+                    session.preferredDownloadAsync = findDownload;
+                    session.rejectPreferredDownload = rejectLocalForSelection;
+                    [session nextWithCompletion:^(NSURL *url, NSString *quality, NSError *error) {
+                        if (cancelled) return;
+                        if (!url || error) { completion(nil,nil); return; }
+                        FMAdaptivePlaybackRegisterURL(url, session, quality,
+                            [NSString stringWithFormat:@"%@:%@", parameters[@"server"], parameters[@"id"]]);
+                        completion(directKugou ? @{@"url":url.absoluteString} : @{@"code":@200, @"data":@{@"url":url.absoluteString, @"quality":@"未知", @"qmc":NSNull.null}}, nil);
+                    }];
                     return;
                 }
                 NSString *trackID = parameters[@"id"];
@@ -525,7 +614,7 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                         NSString *identifier = [runtime resolveIsolatedMusicURLForSource:source musicInfo:info quality:quality timeout:timeout completion:resolved];
                         return ^{ [runtime cancelRequestWithIdentifier:identifier]; };
                     }];
-                session.preferredDownload = ^NSURL *{ return [downloads lookupTrack:recording]; };
+                session.preferredDownloadAsync = findDownload;
                 session.rejectPreferredDownload = rejectLocalForSelection;
                 [session setReplayLookup:^NSURL *(NSString *quality, FMQualityCandidateOrigin origin) {
                     NSString *key = cacheKey(quality);
@@ -613,7 +702,7 @@ __attribute__((constructor)) static void FMXInitialize(void) {
                 NSArray *resolvable = FMTrackQualities(source,info,advertised);
                 if (resolvable.count || FMXPlaybackQualities(advertised,resolvable,source,parameters[@"id"],FMXManager.shared.replayNamespace).count) return YES;
             }
-            return [FMPreferredDownloadStore.sharedStore lookupTrack:FMXRecordingRequest(parameters, info)] != nil;
+            return [FMPreferredDownloadStore.sharedStore hasRegisteredCandidateForTrack:FMXRecordingRequest(parameters, info)];
         }];
         [FMExtensionProtocol install];
         dispatch_async(dispatch_get_main_queue(), ^{

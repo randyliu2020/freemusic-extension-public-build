@@ -22,24 +22,96 @@
             __block FMXManager *manager;__block NSURL *directory;
             Main(^{manager=[(id)NSClassFromString(@"FMXManager") shared];[manager disable];directory=manager.directory;});
             NSString *inited=@"lx.send('inited',{sources:{tx:{type:'music',actions:['musicUrl'],qualitys:['128k']}}});";
-            NSString *slow=[@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/slow'));setTimeout(()=>{" stringByAppendingFormat:@"%@},300);",inited];
+            NSString *slow=[@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/slow'));setTimeout(()=>{" stringByAppendingFormat:@"%@},8000);",inited];
             NSString *fast=[@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/fast'));" stringByAppendingString:inited];
             Check([slow writeToURL:[directory URLByAppendingPathComponent:@"V8Slow.js"] atomically:YES encoding:NSUTF8StringEncoding error:nil] && [fast writeToURL:[directory URLByAppendingPathComponent:@"V8Fast.js"] atomically:YES encoding:NSUTF8StringEncoding error:nil],@"Write delayed and immediate authored fixtures");
-            Main(^{[manager activate:@{@"file":@"V8Slow.js",@"name":@"Slow fixture"}];[manager activate:@{@"file":@"V8Fast.js",@"name":@"Fast fixture"}];});
-            Check(Until(^BOOL{return manager.runtime.manifest && [manager.selectedFile isEqual:@"V8Fast.js"];},5),@"Last source initialization wins");
-            [NSThread sleepForTimeInterval:0.5];
+            Main(^{[manager refreshFiles];});
+            Check(Until(^BOOL{
+                if (!manager.files.count) return NO;
+                NSArray *names=[manager.files valueForKey:@"file"];
+                return [names containsObject:@"V8Slow.js"] && [names containsObject:@"V8Fast.js"];
+            },5),@"Both fixture files are present before activating or deleting by row");
+            __block LXSourceRuntime *slowRuntime=nil;
+            Main(^{[manager activate:@{@"file":@"V8Slow.js",@"name":@"Slow fixture"}];});
+            Check(Until(^BOOL{
+                LXSourceRuntime *runtime=manager.runtime;
+                if (![manager.loadingFile isEqual:@"V8Slow.js"] || !runtime || runtime.manifest ||
+                    ![SmokeRuntimeResources(runtime)[@"timers"] unsignedIntegerValue]) return NO;
+                slowRuntime=runtime; return YES;
+            },5),@"The actual slow runtime starts its timer before the replacement begins");
+            Main(^{[manager activate:@{@"file":@"V8Fast.js",@"name":@"Fast fixture"}];});
+            Check(Until(^BOOL{
+                return manager.runtime.manifest && [manager.selectedFile isEqual:@"V8Fast.js"] &&
+                       [SmokeRuntimeResources(slowRuntime)[@"invalidated"] boolValue];
+            },5),@"Last successful source initializes and really retires the previous worker");
             Main(^{
-                Check([manager.selectedFile isEqual:@"V8Fast.js"] && [[NSUserDefaults.standardUserDefaults stringForKey:@"FMX.selectedSource"] isEqual:@"V8Fast.js"] && ![NSUserDefaults.standardUserDefaults boolForKey:@"FMX.sourceActivationPending"],@"Late retired runtime cannot overwrite persisted last selection");
+                Check([[NSUserDefaults.standardUserDefaults stringForKey:@"FMX.selectedSource"] isEqual:@"V8Fast.js"] &&
+                      ![NSUserDefaults.standardUserDefaults boolForKey:@"FMX.sourceActivationPending"],@"Retired runtime cannot overwrite the persisted last selection");
+                NSUInteger index=[manager.files indexOfObjectPassingTest:^BOOL(NSDictionary *file,NSUInteger idx,BOOL *stop){return [file[@"file"] isEqual:@"V8Slow.js"];}];
+                Check(manager.files.count && index!=NSNotFound,@"Pending source has a concrete catalogue row");
                 [manager activate:@{@"file":@"V8Slow.js",@"name":@"Slow fixture"}];
                 Check([manager.loadingFile isEqual:@"V8Slow.js"] && !manager.selectedFile,@"Initializing source is tracked separately from active checkmark");
-                [manager refreshFiles];
-                NSUInteger index=[manager.files indexOfObjectPassingTest:^BOOL(NSDictionary *file,NSUInteger idx,BOOL *stop){return [file[@"file"] isEqual:@"V8Slow.js"];}];
-                Check(index!=NSNotFound,@"Pending source exists in production source list");
                 UITableViewController *panel=[[(id)NSClassFromString(@"FMXPanel") alloc] initWithStyle:UITableViewStyleInsetGrouped];
                 [(id)panel tableView:panel.tableView commitEditingStyle:UITableViewCellEditingStyleDelete forRowAtIndexPath:[NSIndexPath indexPathForRow:index+1 inSection:1]];
                 Check(!manager.runtime&&!manager.loadingFile&&!manager.selectedFile,@"Deleting an initializing source retires it immediately");
             });
-            [NSThread sleepForTimeInterval:0.5];
+            __block dispatch_queue_t drain; Main(^{drain=[manager valueForKey:@"sourceIO"];}); dispatch_sync(drain,^{});
             Main(^{Check(!manager.runtime && [[NSUserDefaults.standardUserDefaults stringForKey:@"FMX.selectedSource"] isEqual:@"V8Fast.js"] && [NSUserDefaults.standardUserDefaults boolForKey:@"FMX.sourceActivationPending"] && ![NSFileManager.defaultManager fileExistsAtPath:[directory URLByAppendingPathComponent:@"V8Slow.js"].path],@"Deleting pending source prevents late activation and preserves the different last working choice");[manager disable];});
             return @{@"real_runtime_retirement":@YES,@"late_initialization_cannot_commit":@YES,@"deleting_initializing_source_cancels_runtime":@YES,@"deleting_pending_preserves_previous_choice":@YES};
+        }];
+        [self test:@"deleting_saved_source_while_replacement_is_read_does_not_clear_new_cache" body:^NSDictionary *{
+            __block FMXManager *manager; __block NSURL *directory; __block dispatch_queue_t queue;
+            Main(^{manager=[(id)NSClassFromString(@"FMXManager") shared]; [manager disable];directory=manager.directory;queue=[manager valueForKey:@"sourceIO"];});
+            NSURL *a=[directory URLByAppendingPathComponent:@"V14DeleteSavedA.js"];
+            NSURL *b=[directory URLByAppendingPathComponent:@"V14KeepPendingB.js"];
+            NSDictionary *sourceA=@{@"file":a.lastPathComponent,@"name":@"Saved A"};
+            NSDictionary *sourceB=@{@"file":b.lastPathComponent,@"name":@"Replacing B"};
+            NSString *script=@"lx.on('request',()=>Promise.resolve('https://fixture.invalid/local'));lx.send('inited',{sources:{tx:{type:'music',actions:['musicUrl'],qualitys:['128k']}}});";
+            dispatch_semaphore_t entered=dispatch_semaphore_create(0), release=dispatch_semaphore_create(0);
+            __block BOOL expired=NO;
+            @try {
+                Check([script writeToURL:a atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+                      [script writeToURL:b atomically:YES encoding:NSUTF8StringEncoding error:nil],@"Write two independent authored sources");
+                Main(^{[manager refreshFiles];[manager activate:sourceA];});
+                Check(Until(^BOOL{
+                    NSArray *names=[manager.files valueForKey:@"file"];
+                    return names.count && [names containsObject:a.lastPathComponent] && [names containsObject:b.lastPathComponent] &&
+                           manager.runtime.manifest && [manager.selectedFile isEqual:a.lastPathComponent];
+                },5),@"Saved source A and selectable files are ready before the race");
+                dispatch_async(queue,^{
+                    dispatch_semaphore_signal(entered);
+                    expired=dispatch_semaphore_wait(release,dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC))!=0;
+                });
+                @try {
+                    Check(dispatch_semaphore_wait(entered,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))==0,@"Hold B before its source read");
+                    Main(^{
+                        [manager activate:sourceB];
+                        Check([manager.loadingFile isEqual:b.lastPathComponent] && !manager.runtime,@"B is selected, but its read has not started");
+                        NSArray *names=[manager.files valueForKey:@"file"];
+                        NSUInteger row=[names indexOfObject:a.lastPathComponent];
+                        Check(names.count && row!=NSNotFound,@"Saved source A has a catalogue row");
+                        UITableViewController *panel=[[(id)NSClassFromString(@"FMXPanel") alloc] initWithStyle:UITableViewStyleInsetGrouped];
+                        [(id)panel tableView:panel.tableView commitEditingStyle:UITableViewCellEditingStyleDelete forRowAtIndexPath:[NSIndexPath indexPathForRow:row+1 inSection:1]];
+                        Check([manager.loadingFile isEqual:b.lastPathComponent] &&
+                              [NSUserDefaults.standardUserDefaults boolForKey:@"FMX.sourceActivationPending"] &&
+                              ![NSUserDefaults.standardUserDefaults objectForKey:@"FMX.selectedSource"],
+                              @"Deleting old A cannot remove B's in-progress activation guard");
+                    });
+                } @finally { dispatch_semaphore_signal(release); }
+                dispatch_sync(queue,^{});
+                Check(!expired && Until(^BOOL{return manager.runtime.manifest && [manager.selectedFile isEqual:b.lastPathComponent];},5),@"B finishes its real source activation");
+                Main(^{
+                    FMReplayCache *cache=[(id)NSClassFromString(@"FMReplayCache") sharedCache];
+                    NSString *key=[cache keyForNamespace:manager.replayNamespace platform:@"tx" trackID:@"authored-cache-key" quality:@"128k"];
+                    NSURL *address=[NSURL URLWithString:@"https://fixture.invalid/authored-address"];
+                    Check(key && [cache isCurrentKey:key],@"B's published replay namespace is still the active underlying cache");
+                    [cache saveAddress:address forKey:key];
+                    Check([[cache addressForKey:key] isEqual:address],@"New source can really write and read its own cache after A is deleted");
+                });
+                return @{@"source_io_gate_expired":@(expired),@"pending_guard_preserved":@YES,@"new_cache_round_trip":@YES};
+            } @finally {
+                Main(^{[manager disable];});
+                for(NSURL *file in @[a,b]) [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+                Main(^{[manager refreshFiles];});
+            }
         }];

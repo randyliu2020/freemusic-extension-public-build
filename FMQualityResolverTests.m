@@ -71,8 +71,67 @@ static void TestReplayOrdering(void) {
     current=NO;if(pending)pending(URL(@"late"),nil);
     Check(Wait(^BOOL{return failed!=nil;},2)&&failed.code==FMQualityResolverSourceChanged&&!links.count&&attempts.count==2,@"retired refresh cannot write cache or continue lower qualities");
 }
+static void TestAsyncRegisteredDownloads(void) {
+    NSURL *first = [NSURL fileURLWithPath:@"/tmp/authored-first.wav"];
+    NSURL *backup = [NSURL fileURLWithPath:@"/tmp/authored-backup.m4a"];
+    __block NSUInteger js=0, rejected=0, deliveries=0;
+    __block BOOL selected=YES;
+    __block void (^held)(NSURL *);
+    __block NSURL *received;
+    __block NSError *failure;
+    FMQualityAttemptResolver remote=^dispatch_block_t(NSString *quality,NSTimeInterval timeout,FMQualityAttemptCompletion done){
+        js++; done(URL(quality),nil); return nil;
+    };
+    void (^lookup)(void (^)(NSURL *))=^(void (^done)(NSURL *)){ held=[done copy]; };
+    FMQualityResolutionCompletion delivery=^(NSURL *url, NSString *quality, NSError *error){
+        deliveries++; received=url; failure=error;
+    };
+    FMQualityResolver *session=Session(@[@"320k"],2,^BOOL{return selected;},remote);
+    session.preferredDownloadAsync=lookup;
+    session.rejectPreferredDownload=^(NSURL *failed){ if([failed isEqual:first]) rejected++; };
+    [session nextWithCompletion:delivery];
+    Pump(0.01);
+    Check(held && !js && !deliveries,@"no JS or premature delivery while a registered file is being validated");
+    void (^previous)(NSURL *)=[held copy];
+    if(held)held(first);
+    Check(Wait(^BOOL{return deliveries==1;},2) && [received isEqual:first] && !failure && !js,
+          @"asynchronously validated manual audio wins without remote resolution");
+    held=nil;
+    [session nextWithCompletion:delivery];
+    Check(rejected==1 && held && js==0,@"actual playback failure rejects the first local revision then waits for a second local lookup");
+    if(previous)previous(nil);
+    Pump(0.01);
+    Check(deliveries==1 && js==0,@"late callback from the first lookup cannot start JS while the second is pending");
+    if(held)held(backup);
+    Check(Wait(^BOOL{return deliveries==2;},2) && [received isEqual:backup] && !js,
+          @"usable alternative local recording survives a failed first player");
+    held=nil;
+    [session nextWithCompletion:delivery];
+    if(held)held(nil);
+    Check(Wait(^BOOL{return deliveries==3;},2) && js==1 && [received isEqual:URL(@"320k")],
+          @"confirmed local miss starts remote resolution exactly once");
+
+    deliveries=0; js=0; held=nil; received=nil; failure=nil;
+    session=Session(@[@"320k"],2,^BOOL{return selected;},remote); session.preferredDownloadAsync=lookup;
+    [session nextWithCompletion:delivery]; [session cancel];
+    if(held){held(nil);held(first);}
+    Check(Wait(^BOOL{return deliveries>0;},2) && deliveries==1 && !received && failure.code==NSURLErrorCancelled && !js,
+          @"cancelled asynchronous lookup cannot emit a URL or start JS");
+    deliveries=0; held=nil; received=nil; failure=nil;
+    session=Session(@[@"320k"],2,^BOOL{return selected;},remote); session.preferredDownloadAsync=lookup;
+    [session nextWithCompletion:delivery]; selected=NO;
+    if(held)held(first);
+    Check(Wait(^BOOL{return deliveries>0;},2) && deliveries==1 && !received && failure.code==FMQualityResolverSourceChanged && !js,
+          @"a selection change retires a delayed local URL before JS or delivery");
+    selected=YES;
+    session=Session(@[@"320k"],2,^BOOL{return selected;},remote);
+    session.preferredDownloadAsync=^(void (^done)(NSURL *)){ dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{done(first);}); };
+    Check([NextURL(session,@"local") isEqual:first] && !js,@"returning to the recording reuses local audio through a fresh selection");
+}
+
 int main(void) { @autoreleasepool {
     TestReplayOrdering();
+    TestAsyncRegisteredDownloads();
     NSArray *all=@[@"128k",@"flac",@"320k",@"flac24bit",@"unsupported",@"flac"];
     Check([[FMQualityResolver orderedQualitiesForPlatform:@"qq" supportedQualities:all] isEqual:@[@"flac24bit",@"flac",@"320k",@"128k"]],@"quality intersection is unique highest to lowest");
     Check([[FMQualityResolver orderedQualitiesForPlatform:@"kg" supportedQualities:all] isEqual:@[@"flac24bit",@"flac",@"320k",@"128k"]],@"Kugou tries all track-eligible qualities");

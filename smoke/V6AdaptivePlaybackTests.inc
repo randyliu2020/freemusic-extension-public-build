@@ -179,6 +179,7 @@
         NSURL *authored=SmokeWriteQualityWave();
         NSData *previous=[NSData dataWithContentsOfURL:index];
         __block id localFixture=nil;
+        __block NSTimeInterval healthySetupMS=0;
         @try {
             Check(![files fileExistsAtPath:index.path] || previous,@"Can read active fixture registry");
             NSArray *rows=previous ? [NSJSONSerialization JSONObjectWithData:previous options:0 error:nil] : @[];
@@ -189,6 +190,27 @@
                   [[NSJSONSerialization dataWithJSONObject:rows options:0 error:nil] writeToURL:index atomically:YES] &&
                   [@"authored invalid media" writeToURL:badFile atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
                   [files copyItemAtURL:authored toURL:opaque error:nil],@"Create registered corrupt and misnamed authored local media");
+            NSURL *healthy=[downloads URLByAppendingPathComponent:[base stringByAppendingPathExtension:@"wav"]];
+            Check([files copyItemAtURL:authored toURL:healthy error:nil],@"Create a normal registered native file");
+            @try {
+                Main(^{
+                    void (*didSetup)(id,AVPlayer *)=dlsym(self.extensionHandle,"FMAdaptiveNativeDidSetup");
+                    Check(didSetup!=NULL,@"Native player setup is observable");
+                    id healthyFixture=CFBridgingRelease(create());
+                    @try {
+                        NSDictionary *before=diagnostics();
+                        startPaused((__bridge void *)healthyFixture,(__bridge void *)healthy);
+                        AVPlayer *player=CFBridgingRelease(copyPlayer((__bridge void *)healthyFixture));
+                        CFTimeInterval t=NSProcessInfo.processInfo.systemUptime;
+                        for(NSUInteger i=0;i<32;i++) didSetup(healthyFixture,player);
+                        healthySetupMS=(NSProcessInfo.processInfo.systemUptime-t)*1000;
+                        NSDictionary *after=diagnostics();
+                        Check([after[@"native_local_bindings"] unsignedIntegerValue] >= [before[@"native_local_bindings"] unsignedIntegerValue]+32 &&
+                              [after[@"native_recovery_lookups"] isEqual:before[@"native_recovery_lookups"]],
+                              @"32 normal native local setups perform zero download registry or decoder recovery lookups");
+                    } @finally { transition(); stop((__bridge void *)healthyFixture); }
+                });
+            } @finally { [files removeItemAtURL:healthy error:nil]; }
             Main(^{
                 localFixture=CFBridgingRelease(create());
                 // Intentionally skip registerURL: exercise the unmediated native path.
@@ -218,6 +240,7 @@
         Main(^{numbers=diagnostics();});
         return @{@"actual_corrupt_media_failures":@(realFailures),@"real_lower_media_playback_successes":@(successes),
             @"paused_state_cases":@(pausedChecks),@"source_or_track_cancellation_cases":@(cancelChecks),
+            @"healthy_native_setups":@32,@"healthy_setup_ms":@(healthySetupMS),@"healthy_native_recovery_lookups":@0,
             @"direct_native_offline_recovery":@YES,@"production":numbers ?: @{},@"synthetic_failure_notifications":@NO,@"external_network_used":@NO,
             @"swift_url_and_self_abi_verified":@YES,@"original_app_runtime_verified":@NO,
             @"midstream_seek_recovery_tested":@NO};

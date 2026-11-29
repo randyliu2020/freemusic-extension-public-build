@@ -9,6 +9,11 @@ private func count(_ key: String) {
 
 private struct OriginalSettingsList: View {
     @AppStorage("searchPlatform") private var selectedPlatform: Int = 3
+    private static let settingsTitle: String = {
+        guard let path = Bundle.main.path(forResource: "zh-Hans", ofType: "lproj"),
+              let bundle = Bundle(path: path) else { return "设置" }
+        return bundle.localizedString(forKey: "settings.title", value: "设置", table: nil)
+    }()
     private func originalAction() { count("smoke.swiftui.original-action-count") }
     private func originalInfo() { count("smoke.swiftui.original-info-count") }
     private func chooseQishui() {
@@ -47,7 +52,7 @@ private struct OriginalSettingsList: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("设置")
+        .navigationTitle(Text(verbatim: Self.settingsTitle))
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(action: originalInfo) {
@@ -108,6 +113,9 @@ private struct OriginalNavigationFixture: View {
             .navigationDestination(for: String.self) { value in
                 if value == "settings" { OriginalSettingsList() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("smoke.swiftui.settings-path"))) { note in
+            if let open = note.object as? Bool { path = open ? ["settings"] : [] }
         }
     }
 }

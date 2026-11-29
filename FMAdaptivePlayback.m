@@ -23,6 +23,7 @@ extern bool FMAdaptiveBridgeSetupURL(void *owner, void *urlObject);
 @property(nonatomic,strong) AVPlayerItem *item;
 @property(nonatomic,strong) FMQualityResolver *session;
 @property(nonatomic,copy) NSString *quality, *trackKey;
+@property(nonatomic,copy) NSURL *nativeFile;
 @property(nonatomic) NSUInteger revision;
 @property(nonatomic) BOOL retired, recovering, waitingRestore, observing;
 @property(nonatomic) float intentRate;
@@ -47,6 +48,7 @@ static void (^FMPlayerObserver)(id,AVPlayer *,NSString *);
 static FMNativeSetup FMSetup;
 static FMNativeFailure FMFailure;
 static BOOL FMImageAllowed, FMHooksInstalled;
+static NSUInteger FMLazyLocalBindings, FMNativeRecoveryLookups;
 static NSUInteger FMBoundCount, FMRetryCount, FMRecoveredCount, FMExhaustedCount, FMCanceledCount, FMAmbiguousCount;
 static _Thread_local NSUInteger FMRebuildDepth, FMNativeFailureDepth, FMIntentSuppression;
 static const void *FMBindingKey=&FMBindingKey;
@@ -221,28 +223,34 @@ void FMAdaptivePlaybackSourceTransition(void) {
     for(FMAdaptiveBinding *binding in FMBindings.objectEnumerator.allObjects){FMRetire(binding,YES);FMCanceledCount++;}
     [FMBindings removeAllObjects];
 }
-// "Local downloads" can create a native player without a resolver registration.
-// Bind its *registered* file to the same recovery/intent/seek machinery. The
-// first request here happens only after that actual player's I/O failure.
-static FMAdaptiveRegistration *FMNativeDownloadRegistration(NSURL *file) {
-    if (!file.isFileURL) return nil;
+// Checking the URL spelling does not read the directory, index, or media.
+// Native direct playback needs only user intent until its player actually fails.
+static BOOL FMCanRecoverLocalPath(NSURL *url) {
+    if (!url.isFileURL) return NO;
+    NSURL *parent = url.URLByDeletingLastPathComponent;
+    NSString *name = parent.lastPathComponent;
+    return [name isEqual:@"Downloads"] || [name isEqual:@"DownloadAssets"] || [name isEqual:@"MusicCache"] ||
+           [parent.URLByDeletingLastPathComponent.lastPathComponent isEqual:@"FreeMusicDownloadFormatHints"];
+}
+
+static FMQualityResolver *FMLocalRecoverySession(FMAdaptiveBinding *binding) {
     FMPreferredDownloadStore *store = FMPreferredDownloadStore.sharedStore;
-    NSDictionary *track = [store registeredTrackForNativeFile:file];
-    if (!track) return nil;
     NSUInteger selection = store.playbackSelection;
-    FMQualityResolver *session = [[FMQualityResolver alloc] initWithPlatform:track[@"server"] supportedQualities:@[] timeout:5
+    NSURL *file = binding.nativeFile;
+    __weak FMAdaptiveBinding *weak = binding;
+    FMQualityResolver *session = [[FMQualityResolver alloc] initWithPlatform:@"local" supportedQualities:@[] timeout:5
         isCurrent:^BOOL { return store.playbackSelection == selection; }
         resolve:^dispatch_block_t(NSString *quality, NSTimeInterval timeout, FMQualityAttemptCompletion done) { done(nil,nil); return nil; }];
-    session.preferredDownload = ^NSURL *{
-        [store rejectURL:file forSelection:selection];
-        return [store lookupTrack:track];
+    session.preferredDownloadAsync = ^(void (^done)(NSURL *)){
+        FMNativeRecoveryLookups++;
+        [store lookupReplacementForNativeFile:file forSelection:selection completion:^(NSDictionary *track, NSURL *url) {
+            FMAdaptiveBinding *current = weak;
+            if (track && FMStillCurrent(current)) current.trackKey = [NSString stringWithFormat:@"%@:%@",track[@"server"],track[@"id"]];
+            done(url);
+        }];
     };
     session.rejectPreferredDownload = ^(NSURL *failed) { [store rejectURL:failed forSelection:selection]; };
-    FMAdaptiveRegistration *entry = [FMAdaptiveRegistration new];
-    entry.session = session;
-    entry.trackKey = [NSString stringWithFormat:@"%@:%@",track[@"server"],track[@"id"]];
-    entry.quality = @"local";
-    return entry;
+    return session;
 }
 void FMAdaptiveNativeDidSetup(id manager,AVPlayer *player) {
     FMState();
@@ -253,8 +261,8 @@ void FMAdaptiveNativeDidSetup(id manager,AVPlayer *player) {
     // registration. Protect the actual file bound to every newly installed item.
     if (URL.isFileURL) [FMReplayCache.sharedCache protectAudio:URL forPlaybackItem:item];
     FMAdaptiveRegistration *entry=URL ? FMURLs[URL.absoluteString] : nil;
-    if (!entry) entry=FMNativeDownloadRegistration(URL);
-    else if(entry.ambiguous || NSProcessInfo.processInfo.systemUptime-entry.created>600)entry=nil;
+    BOOL nativeFile = !entry && FMCanRecoverLocalPath(URL);
+    if (entry && (entry.ambiguous || NSProcessInfo.processInfo.systemUptime-entry.created>600))entry=nil;
     FMAdaptiveBinding *old=[FMBindings objectForKey:manager];
     if(entry.continuation && entry.continuation!=old)entry=nil;
     FMAdaptiveBinding *binding=entry.continuation;
@@ -262,14 +270,20 @@ void FMAdaptiveNativeDidSetup(id manager,AVPlayer *player) {
     FMPlaybackQualityDisplayObserve(manager,player,entry.quality);
     FMPlaybackSequenceDidSetup(manager,player);
     if(FMPlayerObserver)FMPlayerObserver(manager,player,entry.quality);
-    if(!entry||!item)return;
-    [FMURLs removeObjectForKey:URL.absoluteString];
+    if ((!entry && !nativeFile) || !item) return;
+    if (entry) [FMURLs removeObjectForKey:URL.absoluteString];
     if(!binding){binding=[FMAdaptiveBinding new];binding.intentRate=player.rate>0?player.rate:0;binding.lastTime=0;}
     else [binding detach];
     binding.owner=manager;binding.player=player;binding.item=item;binding.session=entry.session;
     binding.quality=entry.quality;binding.trackKey=entry.trackKey;binding.retired=NO;binding.recovering=NO;binding.revision++;
     [FMBindings setObject:binding forKey:manager];
     objc_setAssociatedObject(player,FMBindingKey,binding,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (nativeFile) {
+        binding.nativeFile = URL; binding.quality = @"local";
+        FMLazyLocalBindings++;
+        return;
+    }
+    binding.nativeFile = nil;
     if (entry.session.didBindPlayer) entry.session.didBindPlayer(player,URL,entry.quality);
     __weak FMAdaptiveBinding *weak=binding;
     binding.timer=[player addPeriodicTimeObserverForInterval:CMTimeMakeWithSeconds(0.5,600) queue:dispatch_get_main_queue() usingBlock:^(CMTime time){
@@ -323,6 +337,7 @@ BOOL FMAdaptiveNativeHandleFailure(id manager,AVPlayer *currentNativePlayer) {
     binding.resumeTime=isfinite(seconds)&&seconds>=0?seconds:binding.lastTime;
     NSUInteger revision=binding.revision;
     FMRetryCount++;
+    if (!binding.session && binding.nativeFile) binding.session=FMLocalRecoverySession(binding);
     [binding.session nextWithCompletion:^(NSURL *URL,NSString *quality,NSError *error){
         if(!FMStillCurrent(binding)||binding.revision!=revision)return;
         if(error && ([error.domain isEqual:FMQualityResolverErrorDomain] &&
@@ -352,7 +367,8 @@ NSDictionary *FMAdaptivePlaybackDiagnostics(void) {
     return @{@"installed":@(FMImageAllowed&&FMHooksInstalled),@"bound":@(FMBoundCount),
         @"retry":@(FMRetryCount),@"recovered":@(FMRecoveredCount),@"exhausted":@(FMExhaustedCount),
         @"cancelled":@(FMCanceledCount),@"ambiguousURLs":@(FMAmbiguousCount),
-        @"pending":@(FMURLs.count),@"owners":@(FMBindings.count)};
+        @"pending":@(FMURLs.count),@"owners":@(FMBindings.count),
+        @"native_local_bindings":@(FMLazyLocalBindings),@"native_recovery_lookups":@(FMNativeRecoveryLookups)};
 }
 #if defined(FMX_ADAPTIVE_PLAYBACK_TESTING) && FMX_ADAPTIVE_PLAYBACK_TESTING && TARGET_OS_SIMULATOR
 void FMAdaptivePlaybackTestConfigureNative(void *setup,void *failure) {

@@ -138,27 +138,42 @@ static BOOL FMQValidURL(NSURL *URL) {
     if (_saveAddress && origin == FMQualityCandidateFromJS) _saveAddress(quality,URL);
     [self completeURL:URL quality:quality error:nil];
 }
+- (BOOL)deliverLocalCandidate:(NSURL *)manual {
+    if (manual.isFileURL && ![_returnedURLs containsObject:manual.absoluteString]) {
+        [self deliverCandidate:manual quality:@"local" origin:FMQualityCandidateFromManualDownload refreshed:NO];
+        return YES;
+    }
+    for (NSString *quality in (_lookup ? _qualities : @[])) {
+        NSURL *local = _lookup(quality,FMQualityCandidateFromAudioCache);
+        if (local.isFileURL && ![_returnedURLs containsObject:local.absoluteString]) {
+            [self deliverCandidate:local quality:quality origin:FMQualityCandidateFromAudioCache refreshed:NO];
+            return YES;
+        }
+    }
+    return NO;
+}
 - (void)attemptNext {
     if (!_completion) return;
     if (_terminalError) { [self completeURL:nil quality:nil error:_terminalError]; return; }
     if (![self sourceIsCurrent]) { [self terminate:FMQError(FMQualityResolverSourceChanged,@"Source or playback generation changed")]; return; }
-    // A completed local recording is playable without an online quality attempt.
-    // Probe in descending quality within this source and exact track. Keep the
-    // remote cursor untouched, so a failed disk candidate can still try the top tier.
     if (_checkLocalFiles) {
         _checkLocalFiles = NO;
-        NSURL *manual = self.preferredDownload ? self.preferredDownload() : nil;
-        if (manual.isFileURL && ![_returnedURLs containsObject:manual.absoluteString]) {
-            [self deliverCandidate:manual quality:@"local" origin:FMQualityCandidateFromManualDownload refreshed:NO];
+        if (self.preferredDownloadAsync) {
+            NSUInteger lookupToken = ++_attemptToken;
+            self.preferredDownloadAsync(^(NSURL *file) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!self->_completion || self->_attemptToken != lookupToken) return;
+                    ++self->_attemptToken;
+                    if (![self sourceIsCurrent]) {
+                        [self terminate:FMQError(FMQualityResolverSourceChanged,@"Selection changed during local lookup")];
+                    } else if (![self deliverLocalCandidate:file]) {
+                        [self attemptNext];
+                    }
+                });
+            });
             return;
         }
-        for (NSString *quality in (_lookup ? _qualities : @[])) {
-            NSURL *local = _lookup(quality,FMQualityCandidateFromAudioCache);
-            if (local.isFileURL && ![_returnedURLs containsObject:local.absoluteString]) {
-                [self deliverCandidate:local quality:quality origin:FMQualityCandidateFromAudioCache refreshed:NO];
-                return;
-            }
-        }
+        if ([self deliverLocalCandidate:nil]) return;
     }
     if (!_qualities.count || !_resolve) { [self terminate:FMQError(FMQualityResolverNoSupportedQuality,@"No supported common quality")]; return; }
     if (_remaining <= 0.001) { [self terminate:FMQError(NSURLErrorTimedOut,@"Total quality resolution time exhausted")]; return; }

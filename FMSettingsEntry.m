@@ -7,11 +7,23 @@
 // independent source/preferences/storage sections. Never rely on SwiftUI private
 // hosting-controller names, a gear icon, or arbitrary text elsewhere in a window.
 static NSString *const FMEntryIdentifier = @"FMX.SettingsEntry";
+static char FMSettingsTitleKey;
+
+// Only the two settings.title resources in the version-locked package carry
+// this suffix. Strip it before UIKit renders or announces the navigation item.
+static NSString *FMMarkedTitle(NSString *title) {
+    switch (title.length) {
+        case 7: return [title isEqualToString:@"设置\u2063\uFE00\uFE01\uFE00\uFE01"] ? @"设置" : nil;
+        case 13: return [title isEqualToString:@"Settings\u2063\uFE00\uFE01\uFE00\uFE01"] ? @"Settings" : nil;
+        default: return nil;
+    }
+}
 
 @interface FMSettingsRegistration : NSObject
 @property(nonatomic, weak) UIViewController *owner;
 @property(nonatomic, weak) UINavigationItem *item;
 @property(nonatomic, copy) NSString *title;
+@property(nonatomic) BOOL identifiedByMarker;
 @property(nonatomic, strong) UIBarButtonItem *button;
 @property(nonatomic, strong) UIBarButtonItemGroup *group;
 - (void)open:(id)sender;
@@ -40,6 +52,7 @@ static NSString *const FMEntryIdentifier = @"FMX.SettingsEntry";
 @property(nonatomic, strong) NSArray<NSSet<NSString *> *> *markerGroups;
 @property(nonatomic, strong) NSHashTable<UIViewController *> *disappearing;
 @property(nonatomic) NSUInteger attachedCount;
+@property(nonatomic) NSUInteger markerMatches;
 @property(nonatomic) BOOL needsEvidence;
 @property(nonatomic) NSTimeInterval nextEvidenceTime;
 @property(nonatomic, strong) dispatch_queue_t visionQueue;
@@ -258,7 +271,7 @@ static NSUInteger FMFrameContrast(CGImageRef image) {
 }
 - (void)environmentChanged:(NSNotification *)notification { [self schedule]; }
 - (void)publishDiagnostics {
-    NSDictionary *snapshot = @{@"activeEntries":@(self.attachedCount), @"visionInFlight":@(self.visionRequest != nil),
+    NSDictionary *snapshot = @{@"activeEntries":@(self.attachedCount), @"markerMatches":@(self.markerMatches), @"visionInFlight":@(self.visionRequest != nil),
         @"visionAttempts":@(self.visionAttempts), @"visionMatchedPages":@(self.visionMatchedPages), @"visionFailures":@(self.visionFailures),
         @"visionLastImageWidth":@(self.visionLastImageWidth), @"visionLastImageHeight":@(self.visionLastImageHeight),
         @"visionLastImageContrast":@(self.visionLastImageContrast), @"visionLastDrawSucceeded":@(self.visionLastDrawSucceeded),
@@ -412,6 +425,12 @@ static NSUInteger FMFrameContrast(CGImageRef image) {
     if (self.updating) return;
     self.updating = YES;
     NSArray<UIViewController *> *candidates = FMCurrentCandidates();
+    for (UIViewController *owner in candidates) {
+        // The item may have been created before the extension was installed.
+        UINavigationItem *item = owner.navigationItem;
+        NSString *raw = item.title;
+        if (FMMarkedTitle(raw)) item.title = raw;
+    }
     if (self.visionRequest && !self.visionCancelled &&
         (!self.visionOwner || !self.visionProbe || ![candidates containsObject:self.visionOwner] || [self.disappearing containsObject:self.visionOwner] ||
          self.visionProbe.item != self.visionOwner.navigationItem || ![self.visionProbe.title isEqual:FMText(self.visionOwner.navigationItem.title)])) {
@@ -426,6 +445,7 @@ static NSUInteger FMFrameContrast(CGImageRef image) {
         FMSettingsRegistration *registration = [self.entries objectForKey:owner];
         NSString *title = FMText(owner.navigationItem.title);
         if (registration.item != owner.navigationItem || ![registration.title isEqual:title] ||
+            (registration.identifiedByMarker && ![objc_getAssociatedObject(owner.navigationItem, &FMSettingsTitleKey) isEqual:title]) ||
             ![self.titles containsObject:title]) [self forget:owner];
         else if (![candidates containsObject:owner] || [self.disappearing containsObject:owner]) [self detach:registration];
     }
@@ -436,7 +456,8 @@ static NSUInteger FMFrameContrast(CGImageRef image) {
         if ([self.disappearing containsObject:owner] || ![self.titles containsObject:title] || [owner isKindOfClass:UIAlertController.class] ||
             [owner isKindOfClass:UIDocumentPickerViewController.class]) continue;
         FMSettingsRegistration *registration = [self.entries objectForKey:owner];
-        if (!registration) {
+        BOOL marked = [objc_getAssociatedObject(owner.navigationItem, &FMSettingsTitleKey) isEqual:title];
+        if (!registration && !marked) {
             self.needsEvidence = YES;
             NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
             FMSettingsProbe *probe = [self.lastProbe objectForKey:owner];
@@ -454,7 +475,11 @@ static NSUInteger FMFrameContrast(CGImageRef image) {
                 }
                 if (!(probe.mask & 1u) || !(probe.mask & 6u)) { [self beginVisionForOwner:owner probe:probe]; continue; }
             }
+        }
+        if (!registration) {
             registration = [FMSettingsRegistration new];
+            registration.identifiedByMarker = marked;
+            if (marked) self.markerMatches += 1;
             registration.owner = owner; registration.item = owner.navigationItem; registration.title = title;
             registration.button = [[UIBarButtonItem alloc] initWithTitle:@"音源与扩展" style:UIBarButtonItemStylePlain target:registration action:@selector(open:)];
             registration.button.accessibilityIdentifier = FMEntryIdentifier;
@@ -495,6 +520,7 @@ static NSUInteger FMFrameContrast(CGImageRef image) {
     UIViewController *owner = registration.owner;
     if (!owner || [self.entries objectForKey:owner] != registration || ![FMCurrentCandidates() containsObject:owner] ||
         owner.navigationItem != registration.item || ![registration.title isEqual:FMText(owner.navigationItem.title)] ||
+        (registration.identifiedByMarker && ![objc_getAssociatedObject(owner.navigationItem, &FMSettingsTitleKey) isEqual:registration.title]) ||
         owner.navigationController.topViewController != owner || owner.navigationController.visibleViewController != owner ||
         owner.presentedViewController || [self.disappearing containsObject:owner] || owner.isBeingDismissed || owner.isMovingFromParentViewController || owner.transitionCoordinator) return;
     if (self.openPanel) self.openPanel(owner);
@@ -515,7 +541,9 @@ static void FMSettingsDidAppear(UIViewController *self, SEL cmd, BOOL animated) 
     [FMSettings schedule];
     // A SwiftUI navigation destination's accessibility tree may settle after the
     // appearance callback. These are bounded, coalesced retries, not a poll loop.
-    for (NSNumber *delay in @[@0.15, @0.65, @1.2]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [FMSettings schedule]; });
+    if (![FMSettings.titles containsObject:FMText(self.navigationItem.title)] ||
+        objc_getAssociatedObject(self.navigationItem, &FMSettingsTitleKey)) return;
+    for (NSNumber *delay in @[@0.15, @0.65, @1.2]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (FMSettings.needsEvidence) [FMSettings schedule]; });
 }
 static void FMSettingsWillDisappear(UIViewController *self, SEL cmd, BOOL animated) {
     [FMSettings.disappearing addObject:self];
@@ -529,11 +557,15 @@ static void FMSettingsDidLayout(UIViewController *self, SEL cmd) {
     FMOriginalDidLayout(self, cmd);
     // No content scan for home/player layouts. A registered page requires only a
     // cheap containment/title check and may have its host toolbar refreshed.
-    if (FMSettings.attachedCount || [FMSettings.titles containsObject:FMText(self.navigationItem.title)]) [FMSettings schedule];
+    if ([FMSettings.titles containsObject:FMText(self.navigationItem.title)] &&
+        ![FMSettings.entries objectForKey:self]) [FMSettings schedule];
 }
 static void FMSettingsSetTitle(UINavigationItem *self, SEL cmd, NSString *title) {
-    FMOriginalSetTitle(self, cmd, title);
-    if (FMSettings.entries.count || [FMSettings.titles containsObject:FMText(title)]) [FMSettings schedule];
+    NSString *plain = FMMarkedTitle(title);
+    NSString *previous = objc_getAssociatedObject(self, &FMSettingsTitleKey);
+    if (plain != previous) objc_setAssociatedObject(self, &FMSettingsTitleKey, plain, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    FMOriginalSetTitle(self, cmd, plain ?: title);
+    if (plain || previous || FMSettings.entries.count || [FMSettings.titles containsObject:FMText(title)]) [FMSettings schedule];
 }
 static void FMSettingsSetItems(UINavigationItem *self, SEL cmd, NSArray *items, BOOL animated) {
     FMOriginalSetItems(self, cmd, items, animated);

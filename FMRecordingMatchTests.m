@@ -63,6 +63,96 @@ static void RestoreFirstByte(NSURL *url, unsigned char byte, const struct stat *
     if (fd < 0 || pwrite(fd,&byte,1,0) != 1 || futimens(fd,times) != 0 || close(fd)) abort();
 }
 
+// Hold the exact worker entry that validates a file. UI responsiveness is
+// deterministic even on a runner with an unusually fast filesystem/decoder.
+@interface FMPreferredDownloadStore (PerformanceFixture)
+- (NSURL *)playableFile:(NSURL *)url duration:(id)duration;
+- (NSDictionary *)directoryEntries:(NSURL *)directory;
+- (void)refreshIndex;
+@end
+
+@interface FMProbeDownloadStore : FMPreferredDownloadStore
+@property(nonatomic,strong) dispatch_semaphore_t arrived, gate;
+@property(nonatomic) BOOL waited, wrongThread, gateTimedOut;
+@property(nonatomic) NSUInteger probes, indexChecks, directoryChecks;
+@end
+@implementation FMProbeDownloadStore
+- (void)refreshIndex {
+    self.indexChecks++;
+    if (NSThread.isMainThread) self.wrongThread=YES;
+    [super refreshIndex];
+}
+- (NSDictionary *)directoryEntries:(NSURL *)directory {
+    self.directoryChecks++;
+    if (NSThread.isMainThread) self.wrongThread=YES;
+    return [super directoryEntries:directory];
+}
+- (NSURL *)playableFile:(NSURL *)url duration:(id)duration {
+    self.probes++;
+    if (NSThread.isMainThread) self.wrongThread=YES;
+    if (!self.waited && [url.pathExtension isEqual:@"wav"]) {
+        self.waited=YES;
+        dispatch_semaphore_signal(self.arrived);
+        self.gateTimedOut = dispatch_semaphore_wait(self.gate,dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC)) != 0;
+    }
+    return [super playableFile:url duration:duration];
+}
+@end
+
+static NSDictionary *PerformanceFixture(NSURL *root) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *support = [root URLByAppendingPathComponent:@"perf-support" isDirectory:YES];
+    NSURL *docs = [root URLByAppendingPathComponent:@"perf-docs" isDirectory:YES];
+    NSURL *cache = [root URLByAppendingPathComponent:@"perf-cache" isDirectory:YES];
+    NSURL *audio = [docs URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
+    for (NSURL *dir in @[support,audio,cache])
+        if (![files createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) abort();
+    NSDictionary *track = @{@"server":@"qq",@"id":@"fixture-current",@"duration":@3};
+    NSMutableArray *rows = [NSMutableArray arrayWithObject:track];
+    for (NSUInteger i=0; i<4096; i++) {
+        NSString *identifier = @(i+10000).stringValue;
+        [rows addObject:@{@"server":@"wy",@"id":identifier}];
+        if (i<1024) {
+            NSURL *unrelated=[audio URLByAppendingPathComponent:[NSString stringWithFormat:@"wy_%@.mp3",identifier]];
+            if (![NSData.data writeToURL:unrelated options:0 error:nil]) abort();
+        }
+    }
+    Registry([support URLByAppendingPathComponent:@"downloaded_tracks.json"],rows);
+    NSURL *file = [audio URLByAppendingPathComponent:@"qq_fixture-current.wav"]; Sound(file,3);
+    FMProbeDownloadStore *store = [[FMProbeDownloadStore alloc] initWithApplicationSupport:support documents:docs caches:cache];
+    store.arrived=dispatch_semaphore_create(0); store.gate=dispatch_semaphore_create(0);
+    __block NSUInteger stale=0, wrong=0;
+    __block NSURL *last;
+    NSUInteger first=[store beginPlaybackSelection];
+    void (^staleCallback)(NSURL *) = ^(NSURL *url){ if(url || !NSThread.isMainThread) wrong++; stale++; };
+    NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
+    Check([store hasRegisteredCandidateForTrack:track],@"cold routing predicate allows an unindexed registered download");
+    [store lookupTrack:track forSelection:first completion:staleCallback];
+    double coldMS=(NSProcessInfo.processInfo.systemUptime-start)*1000;
+    BOOL running=dispatch_semaphore_wait(store.arrived,dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC))==0;
+    NSUInteger pending=64;
+    start=NSProcessInfo.processInfo.systemUptime;
+    for (NSUInteger i=0; i<pending; i++) {
+        NSUInteger selection=[store beginPlaybackSelection];
+        [store lookupTrack:track forSelection:selection completion:staleCallback];
+    }
+    NSUInteger finalSelection=[store beginPlaybackSelection];
+    BOOL canRoute=[store hasRegisteredCandidateForTrack:track];
+    [store lookupTrack:track forSelection:finalSelection completion:^(NSURL *url){ if(!NSThread.isMainThread) wrong++; last=url; }];
+    double switchMS=(NSProcessInfo.processInfo.systemUptime-start)*1000;
+    dispatch_semaphore_signal(store.gate);
+    NSDate *end=[NSDate dateWithTimeIntervalSinceNow:12];
+    while ((stale<pending+1 || !last) && end.timeIntervalSinceNow>0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    Check(running && !store.gateTimedOut && coldMS<1500 && switchMS<1500 && canRoute,
+          @"64 new selections and cold routing remain responsive while real media validation is blocked");
+    Check(!store.wrongThread && !wrong && stale==pending+1 && [last isEqual:file] && store.indexChecks==2,
+          @"index directory and decoder inspection execute off-main; only the latest queued song performs file work");
+    return @{@"registry_rows":@(rows.count),@"directory_entries":@1025,@"superseded_callbacks":@(stale),
+             @"index_checks":@(store.indexChecks),@"file_probes":@(store.probes),@"directory_checks":@(store.directoryChecks),
+             @"main_thread_file_work":@(store.wrongThread),@"cold_submit_ms":@(coldMS),@"switch_64_submit_ms":@(switchMS)};
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -230,9 +320,10 @@ int main(int argc, const char **argv) {
         [NSFileManager.defaultManager removeItemAtURL:index error:nil];
         Registry([caches URLByAppendingPathComponent:@"downloaded_tracks.json"],@[old]);
         Check([[store lookupServer:@"qq" trackID:@"MiD"] isEqual:sidecar], @"older registry used when primary is absent");
+        NSDictionary *performance=PerformanceFixture(root);
         [NSFileManager.defaultManager removeItemAtURL:root error:nil];
         BOOL passed = YES; for (NSDictionary *item in checks) if (![item[@"passed"] boolValue]) passed=NO;
-        NSDictionary *report = @{@"passed":@(passed), @"assertion_count":@(checks.count), @"checks":checks};
+        NSDictionary *report = @{@"passed":@(passed), @"assertion_count":@(checks.count), @"checks":checks,@"performance":performance};
         NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
         return [json writeToFile:[NSString stringWithUTF8String:argv[1]] atomically:YES] && passed ? 0 : 1;
     }

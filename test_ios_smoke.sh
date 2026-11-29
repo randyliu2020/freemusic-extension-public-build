@@ -183,6 +183,10 @@ info={'CFBundleIdentifier':'org.codex.fmx.smoke','CFBundleExecutable':'FreeMusic
 # Permit only the authored loopback HTTP media fixture; production Info.plist is untouched.
 info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True}
 with (app/'Info.plist').open('wb') as f: plistlib.dump(info,f)
+for language, title in [('zh-Hans','设置'),('en','Settings')]:
+    table = app / (language + '.lproj') / 'Localizable.strings'
+    table.parent.mkdir(exist_ok=True)
+    table.write_bytes(plistlib.dumps({'settings.title': title + '\u2063\ufe00\ufe01\ufe00\ufe01'}, fmt=plistlib.FMT_BINARY))
 manifest={'sdk':sys.argv[2],'developer_dir':__import__('os').environ['DEVELOPER_DIR'],'original_ipa_used':False,'test_macro':'FMX_LOCKSCREEN_TESTING','source_sha256':{name:hashlib.sha256((source/name).read_bytes()).hexdigest() for name in ['FMExtension.m','FMExtensionProtocol.m','FMQishuiSearch.m','FMQishuiSearch.h','FMSettingsEntry.m','FMSettingsEntry.h','FMSearchPreferences.m','FMSearchPreferences.h','LXSourceRuntime.m','LXBootstrap.js','FMLockScreen.m','smoke/Host.m','smoke/SettingsFixture.swift','FMListeningHistory.m','FMListeningHistory.h','FMInsights.m','FMInsights.h','FMInteraction.m','FMInteraction.h','FMLXMC.m','FMLXMC.h']}}
 for name in ['FMLXMCUI.m','FMLXMCUI.h','smoke/LXMCFixture.swift','FMNavigation.m','FMNavigation.h','smoke/NavigationFixture.swift','smoke/InteractionFixture.swift','smoke/V3NavigationTests.inc','FMListeningCapture.m','FMListeningCapture.h']:
     manifest['source_sha256'][name]=hashlib.sha256((source/name).read_bytes()).hexdigest()

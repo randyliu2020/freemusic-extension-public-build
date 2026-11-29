@@ -6,6 +6,7 @@ loading and real compiled-extension tests are separate from this byte-level QA.
 from __future__ import annotations
 
 import argparse
+import plistlib
 import io
 from pathlib import Path
 import shutil
@@ -171,6 +172,24 @@ class ArchiveSafetyTests(unittest.TestCase):
             package.safe_zip_entries(archive)
 
 
+class SettingsResourceTests(unittest.TestCase):
+    def test_only_settings_title_is_tagged_once_in_each_language(self):
+        for title in package.SETTINGS_TITLE_RESOURCES.values():
+            with self.subTest(title=title):
+                original = {"settings.title": title, "tab.settings": title, "sample": "普通文字"}
+                raw = plistlib.dumps(original, fmt=plistlib.FMT_BINARY)
+                tagged = package.marked_settings_resource(raw, title)
+                self.assertTrue(tagged.startswith(b"bplist00"))
+                self.assertEqual(plistlib.loads(tagged), dict(original, **{"settings.title": title + package.SETTINGS_TITLE_MARKER}))
+                with self.assertRaises(package.PackageError):
+                    package.marked_settings_resource(tagged, title)
+
+    def test_unexpected_localization_is_rejected(self):
+        for value in [{}, {"settings.title": "歌单"}, ["Settings"]]:
+            with self.assertRaises(package.PackageError):
+                package.marked_settings_resource(plistlib.dumps(value, fmt=plistlib.FMT_BINARY), "设置")
+
+
 class ActualIPATests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -232,6 +251,23 @@ class ActualIPATests(unittest.TestCase):
         self.assertTrue(report["artwork_1600_enabled"])
         with zipfile.ZipFile(output) as archive:
             self.assertEqual(archive.read(package.MAIN)[artwork.OFFSET:artwork.OFFSET + 4], artwork.NEW_INSTRUCTION)
+
+    def test_fast_settings_only_changes_the_two_original_localization_values(self):
+        output = self.directory / "settings.unsigned.needs-resigning.ipa"
+        report = package.package_ipa(self.original, self.dylib, self.bootstrap, output, mark_settings_title=True)
+        self.assertTrue(report["settings_title_marked"])
+        self.assertEqual(report["settings_title_resources"], sorted(package.SETTINGS_TITLE_RESOURCES))
+        with zipfile.ZipFile(self.output) as baseline, zipfile.ZipFile(output) as marked:
+            self.assertEqual(baseline.namelist(), marked.namelist())
+            for name in baseline.namelist():
+                original = baseline.read(name)
+                if name not in package.SETTINGS_TITLE_RESOURCES:
+                    self.assertEqual(marked.read(name), original, name)
+                    continue
+                expected = plistlib.loads(original)
+                self.assertEqual(expected["settings.title"], package.SETTINGS_TITLE_RESOURCES[name])
+                expected["settings.title"] += package.SETTINGS_TITLE_MARKER
+                self.assertEqual(plistlib.loads(marked.read(name)), expected, name)
 
     def test_cannot_overwrite_original_or_existing_output(self):
         for target in [self.original, self.output]:

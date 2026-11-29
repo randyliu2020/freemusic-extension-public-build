@@ -10,18 +10,25 @@ static const NSUInteger FMXMaximumBodySize = 64 * 1024;
 static FMXParseHandler FMXHandler;
 static FMXParsePredicate FMXPredicate;
 static void (^FMXMetadataObserver)(id);
-static FMQishuiSearchClient *FMXQishuiClient;
+static FMQishuiSearchClient *FMXQishuiClient, *FMXDefaultQishuiClient;
 static NSDictionary<NSString *, NSValue *> *FMXGetterIMPs;
 static _Thread_local const void *FMXActiveGetterObject;
 static _Thread_local const void *FMXActiveGetterClass;
 
 static FMQishuiSearchClient *FMXGetQishuiClient(void) {
-    @synchronized (FMExtensionProtocol.class) {
-        if (!FMXQishuiClient) FMXQishuiClient = FMQishuiSearchClient.nativeClient;
-        return FMXQishuiClient;
-    }
+    @synchronized (FMExtensionProtocol.class) { if (FMXQishuiClient) return FMXQishuiClient; }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        FMQishuiSearchClient *client = FMQishuiSearchClient.nativeClient;
+        @synchronized (FMExtensionProtocol.class) { FMXDefaultQishuiClient = client; }
+    });
+    @synchronized (FMExtensionProtocol.class) { return FMXQishuiClient ?: FMXDefaultQishuiClient; }
 }
-NSDictionary<NSString *, NSString *> *FMXQishuiSearchStatus(void) { return [FMXGetQishuiClient() status]; }
+NSDictionary<NSString *, NSString *> *FMXQishuiSearchStatus(void) {
+    FMQishuiSearchClient *client;
+    @synchronized (FMExtensionProtocol.class) { client = FMXQishuiClient ?: FMXDefaultQishuiClient; }
+    return client ? client.status : @{@"state":@"idle", @"message":@"尚未搜索"};
+}
 
 static NSError *FMXError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:FMXErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey:message}];

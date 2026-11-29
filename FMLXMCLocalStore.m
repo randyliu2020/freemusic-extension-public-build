@@ -117,6 +117,7 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
 @property(nonatomic) int64_t nextReservation;
 @property(nonatomic) NSUInteger commits,failedCommits,cancelled,overwrites,copies;
 @property(nonatomic,copy) NSArray<NSDictionary *> *editorCloudLists;
+@property(nonatomic,copy) NSArray<NSDictionary *> *editorSummary;
 @property(nonatomic,strong) NSCache<NSString *, NSArray *> *editorCloudTracks;
 - (BOOL)nativeListOrder:(NSArray *)ids replacing:(NSArray *)observed commit:(BOOL)commit error:(NSError **)error;
 @end
@@ -208,7 +209,7 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
     // Rename is the commit point. A directory-sync failure cannot be rolled back
     // safely after it; retain the successfully installed state in memory.
     int dir=open(self.directory.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_CLOEXEC);if(dir>=0){fsync(dir);close(dir);}
-    self.state=[state copy];self.commits++;return YES;
+    self.state=[state copy];self.editorSummary=nil;self.commits++;return YES;
 }
 - (NSDictionary *)commitRows:(NSArray *)rows nextRecord:(int64_t)nextRecord error:(NSError **)error{
     NSMutableDictionary *updated=[self.state mutableCopy];updated[@"revision"]=@([self.state[@"revision"] unsignedLongLongValue]+1);updated[@"nextPlaylist"]=@(MIN(self.nextReservation,[self.state[@"nextPlaylist"] longLongValue]));updated[@"nextRecord"]=@(nextRecord);updated[@"playlists"]=rows;
@@ -290,6 +291,7 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
 }
 - (NSArray *)orderedLibrary:(NSArray *)nativeRows {
     NSDictionary *meta = self.state[@"editor"] ?: @{};
+    if (![meta[@"lists"] count] && ![meta[@"order"] count]) return nativeRows;
     NSMutableArray *rows=[NSMutableArray arrayWithCapacity:nativeRows.count];
     for (id raw in nativeRows) {
         NSString *key=FMEditListKey(raw);
@@ -315,13 +317,16 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
         NSArray *cloud=[response[@"code"] integerValue]==200&&[response[@"data"] isKindOfClass:NSArray.class]?response[@"data"]:@[];
         NSMutableArray *safe=[NSMutableArray array];
         for (id row in cloud) {
-            if (!FMEditListKey(row)) continue;
+            if (![row isKindOfClass:NSDictionary.class]) continue;
             NSNumber *identifier=FMInteger([row[@"id"] description]);
             NSString *title=FMText(row[@"title"],256);
             if (identifier.longLongValue<=0 || !title.length) continue;
             [safe addObject:@{@"id":identifier,@"title":title,@"user_id":[row[@"user_id"] description]?:@"",@"count":@([row[@"count"] integerValue])}];
         }
-        self.editorCloudLists=safe;
+        if (![self.editorCloudLists isEqualToArray:safe]) {
+            self.editorCloudLists=safe;
+            self.editorSummary=nil;
+        }
         NSArray *native=[cloud arrayByAddingObjectsFromArray:self.nativePlaylists];
         NSMutableDictionary *result=[response isKindOfClass:NSDictionary.class]?[response mutableCopy]:[NSMutableDictionary dictionary];
         result[@"code"]=@200; result[@"data"]=[self orderedLibrary:native];
@@ -331,13 +336,15 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
 - (NSArray *)editorPlaylists {
     [self.lock lock];
     @try {
+        if (self.editorSummary) return self.editorSummary;
         NSArray *sorted=[self orderedLibrary:[self.editorCloudLists arrayByAddingObjectsFromArray:self.nativePlaylists]];
         NSMutableArray *out=[NSMutableArray array];
         for (NSDictionary *row in sorted) {
             NSString *key=FMEditListKey(row);
             if (key) [out addObject:@{@"key":key,@"id":row[@"id"],@"title":row[@"title"],@"count":row[@"count"]?:@0}];
         }
-        return out;
+        self.editorSummary=out;
+        return self.editorSummary;
     } @finally { [self.lock unlock]; }
 }
 - (NSDictionary *)editorList:(NSString *)key {
@@ -377,6 +384,9 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
             if (![[row[@"id"] description] isEqual:identifier]) continue;
             NSString *key=FMEditListKey(row);
             NSArray *raw=[self editorTrackRows:response[@"data"]];
+            // With locally hidden songs the summary count comes from track
+            // membership. Other detail responses cannot change the summary.
+            if (self.state[@"editor"][@"lists"][key][@"hidden"]) self.editorSummary=nil;
             if (!raw) { [self.editorCloudTracks removeObjectForKey:key]; return response; }
             [self.editorCloudTracks setObject:raw forKey:key cost:MAX(1,raw.count)];
             NSDictionary *prefs=self.state[@"editor"][@"lists"][key];
@@ -427,6 +437,7 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
         if(![existing isEqual:observed] || !FMEditUnique(keys,1500) || keys.count!=existing.count ||
            ![[NSSet setWithArray:keys] isEqualToSet:[NSSet setWithArray:existing]]) return FMEditFail(error,@"歌单列表已变化，请刷新后重试。");
         NSArray *merged=FMListOrderWithKeys(self.state[@"editor"][@"order"],keys);
+        if ([self.state[@"editor"][@"order"] isEqual:merged]) return YES;
         return [self saveEdit:nil key:nil order:merged error:error];
     } @finally { [self.lock unlock]; }
 }
@@ -459,6 +470,8 @@ static NSArray *FMListOrderWithKeys(NSArray *previous, NSArray *keys) {
     if (!commit || !keys.count) return YES;
     NSArray *previous=self.state[@"editor"][@"order"] ?: observed;
     NSArray *order=FMListOrderWithKeys(previous,keys);
+    if ([self.state[@"editor"][@"order"] isEqual:order] &&
+        (!localRows.count || [self.state[@"playlists"] isEqual:localRows])) return YES;
     NSMutableDictionary *meta=[self.state[@"editor"] mutableCopy] ?: [NSMutableDictionary dictionary];
     meta[@"order"]=order;
     NSMutableDictionary *next=[self.state mutableCopy];
